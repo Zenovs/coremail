@@ -158,13 +158,14 @@ Version=1.0
 Type=Application
 Name=CoreMail Desktop
 Comment=E-Mail Client für Linux
-Exec=env APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR=$HOME/.cache/coremail-extract $HOME/.local/bin/coremail-desktop --no-sandbox
+Exec=env APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR=$HOME/.cache/coremail-extract $HOME/.local/bin/coremail-desktop --no-sandbox %u
 Icon=$HOME/.local/share/pixmaps/coremail.png
 Terminal=false
 Categories=Network;Email;Office;
 StartupNotify=true
 StartupWMClass=coremail-desktop
 Keywords=email;mail;imap;smtp;
+MimeType=x-scheme-handler/mailto;
 EOF
 
 chmod +x ~/.local/share/applications/coremail.desktop

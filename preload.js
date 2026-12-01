@@ -34,6 +34,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setBadgeCount: (count) => ipcRenderer.invoke('notification:setBadge', count),
   onEmailOpen: (callback) => ipcRenderer.on('email:open', (event, data) => callback(data)),
   removeEmailOpenListener: () => ipcRenderer.removeAllListeners('email:open'),
+  onMailto: (callback) => ipcRenderer.on('mailto:open', () => callback()),
+  removeMailtoListener: () => ipcRenderer.removeAllListeners('mailto:open'),
+  getPendingMailto: () => ipcRenderer.invoke('mailto:getPending'),
+  isDefaultMailClient: () => ipcRenderer.invoke('mailto:isDefault'),
+  setDefaultMailClient: () => ipcRenderer.invoke('mailto:setDefault'),
   
   // Signatures (v1.2)
   saveSignatures: (signatures) => ipcRenderer.invoke('signatures:save', signatures),

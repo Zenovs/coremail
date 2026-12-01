@@ -155,13 +155,13 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
   const replyToAddr = isReplyAll
     ? [replyTo?.from, ...(replyTo?.cc ? replyTo.cc.split(',').map(s => s.trim()) : [])].filter(Boolean)
     : replyTo?.from ? [replyTo.from] : [];
-  const [toTags,  setToTags]  = useState(isForward ? [] : replyToAddr);
-  const [ccTags,  setCcTags]  = useState([]);
-  const [bccTags, setBccTags] = useState([]);
+  const [toTags,  setToTags]  = useState(isForward ? [] : (composeData?.mailto?.to?.length ? composeData.mailto.to : replyToAddr));
+  const [ccTags,  setCcTags]  = useState(composeData?.mailto?.cc || []);
+  const [bccTags, setBccTags] = useState(composeData?.mailto?.bcc || []);
   const [form, setForm] = useState({
     subject: replyTo
       ? (isForward ? `Fwd: ${replyTo.subject}` : `Re: ${replyTo.subject}`)
-      : '',
+      : (composeData?.mailto?.subject || ''),
   });
   // v7.0: '__ALL__' (vereinheitlichter Posteingang) ist kein sendefähiges
   // Konto — dann mit dem ersten echten Konto starten
@@ -282,6 +282,14 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
       initialEditorTextRef.current = editorRef.current.innerText;
     }
   }, [replyTo, isForward]); // eslint-disable-line
+
+  // mailto: Text aus dem Link in den Editor übernehmen (nur neue Mails)
+  useEffect(() => {
+    const body = composeData?.mailto?.body;
+    if (!editorRef.current || replyTo || !body) return;
+    const safe = body.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    editorRef.current.innerHTML = '<div>' + safe.replace(/\r?\n/g, '<br>') + '</div>';
+  }, []); // eslint-disable-line
 
   // Beim Weiterleiten: Originalanhänge übernehmen (nur einmal beim Mount)
   useEffect(() => {

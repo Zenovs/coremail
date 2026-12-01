@@ -1,6 +1,6 @@
 {
   "name": "coremail-desktop",
-  "version": "8.1.0",
+  "version": "8.2.0",
   "description": "CoreMail Desktop - Lightweight IMAP/SMTP email client for Linux with Microsoft 365 OAuth2 and dark themes",
   "author": "Dario Zenhäusern",
   "license": "MIT",
@@ -71,6 +71,12 @@
       ],
       "icon": "assets/icon.png",
       "category": "Network;Email",
+      "desktop": {
+        "entry": {
+          "MimeType": "x-scheme-handler/mailto;",
+          "Keywords": "email;mail;imap;smtp;"
+        }
+      },
       "synopsis": "Minimaler E-Mail-Client für Linux",
       "description": "CoreMail Desktop - Ein schlanker IMAP/SMTP E-Mail-Client mit dunklem Design",
       "maintainer": "CoreMail Team"
@@ -98,6 +104,14 @@
       ],
       "icon": "assets/icon.png",
       "category": "public.app-category.productivity",
+      "protocols": [
+        {
+          "name": "E-Mail-Link",
+          "schemes": [
+            "mailto"
+          ]
+        }
+      ],
       "darkModeSupport": true,
       "hardenedRuntime": false
     },

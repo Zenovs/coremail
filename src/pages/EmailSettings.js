@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Email, Cursor_1, Renew, Time, DataBase, View, TrashCan, Information } from '@carbon/icons-react';
+import { Email, Cursor_1, Renew, Time, DataBase, View, TrashCan, Information, Link, Checkmark, InProgress } from '@carbon/icons-react';
 import { useTheme } from '../context/ThemeContext';
 
 const MARK_AS_READ_OPTIONS = [
@@ -27,6 +27,33 @@ function EmailSettings() {
   const [localStorageEnabled, setLocalStorageEnabled] = useState(true);
   const [cacheSize, setCacheSize] = useState(0);
   const [alwaysLoadImages, setAlwaysLoadImages] = useState(false);
+  // v8.2: mailto:-Links — ist CoreMail das Standard-Mailprogramm?
+  const [mailtoStatus, setMailtoStatus] = useState({ loading: true, isDefault: null, handler: null, error: null });
+  const [mailtoBusy, setMailtoBusy] = useState(false);
+
+  const refreshMailtoStatus = async () => {
+    if (!window.electronAPI?.isDefaultMailClient) { setMailtoStatus({ loading: false, isDefault: null, handler: null, error: null }); return; }
+    try {
+      const r = await window.electronAPI.isDefaultMailClient();
+      setMailtoStatus({ loading: false, isDefault: r?.success ? !!r.isDefault : null, handler: r?.handler || null, error: r?.success ? null : (r?.error || null) });
+    } catch (e) {
+      setMailtoStatus({ loading: false, isDefault: null, handler: null, error: e.message });
+    }
+  };
+
+  const makeDefaultMailClient = async () => {
+    if (!window.electronAPI?.setDefaultMailClient) return;
+    setMailtoBusy(true);
+    try {
+      const r = await window.electronAPI.setDefaultMailClient();
+      if (r?.success) setMailtoStatus({ loading: false, isDefault: true, handler: r.handler || null, error: null });
+      else setMailtoStatus(prev => ({ ...prev, loading: false, error: r?.error || 'Konnte nicht als Standard festgelegt werden.' }));
+    } catch (e) {
+      setMailtoStatus(prev => ({ ...prev, loading: false, error: e.message }));
+    } finally {
+      setMailtoBusy(false);
+    }
+  };
 
   useEffect(() => {
     // Load settings from localStorage
@@ -44,6 +71,7 @@ function EmailSettings() {
 
     // Calculate cache size
     calculateCacheSize();
+    refreshMailtoStatus();
   }, []);
 
   const calculateCacheSize = () => {
@@ -105,6 +133,46 @@ function EmailSettings() {
 
   return (
     <div className="space-y-6">
+      {/* v8.2: Standard-Mailprogramm (mailto:-Links) */}
+      <div className={`${c.card} ${c.border} border rounded-xl p-6`}>
+        <div className="flex items-center gap-3 mb-2">
+          <Link size={20} className={c.accent} />
+          <h3 className={`text-lg font-semibold ${c.text}`}>Standard-Mailprogramm</h3>
+        </div>
+        <p className={`text-sm ${c.textSecondary} mb-4`}>
+          Ist CoreMail das Standard-Mailprogramm, öffnet ein Klick auf einen E-Mail-Link im Browser oder in
+          Dokumenten direkt «Neue E-Mail» — mit Empfänger, Betreff und Text aus dem Link.
+        </p>
+        <div className="flex flex-wrap items-center gap-3">
+          {mailtoStatus.loading ? (
+            <span className={`text-sm ${c.textSecondary} inline-flex items-center gap-2`}><InProgress size={16} className="animate-spin" /> Status wird geprüft…</span>
+          ) : mailtoStatus.isDefault ? (
+            <span className="cm-badge cm-badge-green text-sm !py-1 !px-2.5"><Checkmark size={14} /><span>CoreMail ist das Standard-Mailprogramm</span></span>
+          ) : (
+            <>
+              <button
+                onClick={makeDefaultMailClient}
+                disabled={mailtoBusy}
+                className={`px-4 py-2 rounded-md text-sm font-medium text-white ${c.accentBg} ${c.accentHover} disabled:opacity-50 inline-flex items-center gap-2`}
+              >
+                {mailtoBusy ? <InProgress size={16} className="animate-spin" /> : <Link size={16} />}
+                CoreMail als Standard festlegen
+              </button>
+              {mailtoStatus.isDefault === false && mailtoStatus.handler && (
+                <span className={`text-xs ${c.textSecondary}`}>Aktuell: {mailtoStatus.handler}</span>
+              )}
+            </>
+          )}
+        </div>
+        {mailtoStatus.error && (
+          <p className="cm-banner cm-banner-amber mt-3 text-sm">{mailtoStatus.error}</p>
+        )}
+        <p className={`text-xs ${c.textSecondary} mt-3`}>
+          Lässt sich die Einstellung hier nicht setzen, geht es auch über die Systemeinstellungen
+          («Standard-Apps» bzw. «Standard-Anwendungen → E-Mail»).
+        </p>
+      </div>
+
       {/* Mark as Read Settings */}
       <div className={`${c.card} ${c.border} border rounded-xl p-6`}>
         <h3 className={`text-lg font-semibold ${c.text} mb-2`}>Als gelesen markieren</h3>

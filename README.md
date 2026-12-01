@@ -147,6 +147,7 @@ echo "CoreMail wurde komplett entfernt!"
 ## ✨ Funktionen
 
 ### 📬 E-Mail &amp; Konten
+- **Standard-Mailprogramm** — E-Mail-Links (mailto:) aus Browser und Dokumenten öffnen «Neue E-Mail» mit Empfänger, Betreff und Text (v8.2)
 - **Mehrere Konten gleichzeitig** — beliebig viele IMAP/SMTP-Konten
 - **Microsoft Exchange / Microsoft 365** — OAuth2-Login via Microsoft Graph API, kein App-Passwort nötig
 - **Hostpoint &amp; Bluewin** — vorkonfigurierte Vorlagen

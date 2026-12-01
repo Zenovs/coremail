@@ -88,6 +88,23 @@ function AppContent() {
   const [fullViewEmail, setFullViewEmail] = useState(null);
   const [currentFolder, setCurrentFolder] = useState('INBOX');
   const [composeData, setComposeData] = useState(null);
+
+  // v8.2: mailto:-Links (Klick im Browser) → «Neue E-Mail» vorausgefüllt öffnen.
+  // Geparst wird im Main-Prozess (lib/pure.js parseMailtoUrl, getestet); hier
+  // kommt nur noch { to, cc, bcc, subject, body } an.
+  useEffect(() => {
+    const api = window.electronAPI;
+    if (!api?.getPendingMailto) return;
+    const openPending = async () => {
+      const mailto = await api.getPendingMailto();
+      if (!mailto) return;
+      setComposeData({ type: 'new', mailto, mailtoTs: Date.now() });
+      setCurrentView('compose');
+    };
+    openPending();
+    api.onMailto?.(openPending);
+    return () => api.removeMailtoListener?.();
+  }, []);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [syncErrorToast, setSyncErrorToast] = useState(null);
   const syncErrorTimerRef = useRef(null);
@@ -269,6 +286,7 @@ function AppContent() {
       case 'compose':
         return (
           <ComposeEmail
+            key={composeData?.mailtoTs}
             onBack={() => { setComposeData(null); setCurrentView('inbox'); }}
             composeData={composeData}
           />

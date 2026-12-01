@@ -395,3 +395,41 @@ test('findOwnAttendee: findet die eigene Adresse unabhängig von Gross-/Kleinsch
   assert.equal(findOwnAttendee(inv, []), null);
   assert.equal(findOwnAttendee(null, ['x@y.ch']), null);
 });
+
+
+// ── parseMailtoUrl (mailto:-Links, v8.2) ─────────────────────────────────────
+const { parseMailtoUrl } = require('../lib/pure');
+
+test('parseMailtoUrl: Adresse, Betreff und Text mit Prozentkodierung', () => {
+  const r = parseMailtoUrl('mailto:info@firma.ch?subject=Hallo%20Welt&body=Zeile%201%0D%0AZeile%202');
+  assert.deepEqual(r.to, ['info@firma.ch']);
+  assert.deepEqual(r.cc, []);
+  assert.deepEqual(r.bcc, []);
+  assert.equal(r.subject, 'Hallo Welt');
+  assert.equal(r.body, 'Zeile 1\nZeile 2');
+});
+
+test('parseMailtoUrl: mehrere Empfänger, cc/bcc, Gross-/Kleinschreibung des Schemas', () => {
+  const r = parseMailtoUrl('MAILTO:a@x.ch,b@x.ch?cc=c@x.ch&bcc=d@x.ch&to=e@x.ch&CC=a@x.ch');
+  assert.deepEqual(r.to, ['a@x.ch', 'b@x.ch', 'e@x.ch']);
+  assert.deepEqual(r.cc, ['c@x.ch']); // a@x.ch steht schon in An
+  assert.deepEqual(r.bcc, ['d@x.ch']);
+  assert.equal(r.subject, '');
+});
+
+test('parseMailtoUrl: «+» bleibt Pluszeichen, kaputte Kodierung stürzt nicht ab', () => {
+  const r = parseMailtoUrl('mailto:max+news@x.ch?subject=A%2BB+C&body=100%');
+  assert.deepEqual(r.to, ['max+news@x.ch']);
+  assert.equal(r.subject, 'A+B+C');
+  assert.equal(r.body, '100%');
+});
+
+test('parseMailtoUrl: unplausible Adressen und Steuerzeichen werden verworfen', () => {
+  const r = parseMailtoUrl('mailto:nicht-mail,<script>@x.ch,ok@x.ch?subject=Zeile1%0ABcc:%20evil@x.ch');
+  assert.deepEqual(r.to, ['ok@x.ch']);
+  assert.equal(r.subject, 'Zeile1 Bcc: evil@x.ch'); // kein Zeilenumbruch mehr im Betreff
+  assert.equal(parseMailtoUrl('https://x.ch'), null);
+  assert.equal(parseMailtoUrl(''), null);
+  assert.equal(parseMailtoUrl(null), null);
+  assert.deepEqual(parseMailtoUrl('mailto:').to, []);
+});
