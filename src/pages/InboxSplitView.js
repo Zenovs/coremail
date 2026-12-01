@@ -3851,6 +3851,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
                       <InvitationCard
                         invitation={selectedEmail.invitation}
                         account={invitationAccount}
+                        messageId={selectedEmail.messageId || null}
                         icsAttachment={calendarAttachment}
                         icsState={calendarAttachment ? attachProgress[calendarAttachment.index] : null}
                         onSaveIcs={() => calendarAttachment && saveAttachment(calendarAttachment, calendarAttachment.index, false)}

@@ -91,7 +91,8 @@ const GITHUB_REPO = 'Zenovs/coremail';
 
 // v7.0: sicherheitskritische pure Functions — extrahiert und getestet (tests/pure.test.js)
 const { compareVersions, isTrustedUpdateUrl, isSafePublicHttpsUrl, matchCondition, matchRule,
-        parseICalendar, isCalendarPart, normalizeAttachments, extractInvitation } = require('./lib/pure');
+        parseICalendar, isCalendarPart, normalizeAttachments, extractInvitation,
+        buildInvitationReply, findOwnAttendee } = require('./lib/pure');
 // v7.3.0: Profil-Export/-Import (tests/profileTransfer.test.js)
 const profileTransfer = require('./lib/profileTransfer');
 
@@ -2564,7 +2565,8 @@ ipcMain.handle('imap:fetchEmailForAccount', async (event, accountId, uid, folder
         listUnsubscribe: extractListUnsubscribe(parsed),
         attachments,
         // v7.2.0: Meeting-Einladung (text/calendar) ausgewertet mitliefern
-        invitation: extractInvitation(attachments, parsed)
+        // v8.1: inkl. eigener, bereits gesendeter Antwort (myResponse)
+        invitation: withOwnInvitationReply(accountId, extractInvitation(attachments, parsed))
       }
     };
   } catch (error) {
@@ -2702,7 +2704,8 @@ ipcMain.handle('imap:fetchEmail', async (event, uid) => {
         listUnsubscribe: extractListUnsubscribe(parsed),
         attachments,
         // v7.2.0: Meeting-Einladung (text/calendar) ausgewertet mitliefern
-        invitation: extractInvitation(attachments, parsed)
+        // v8.1: inkl. eigener, bereits gesendeter Antwort (myResponse)
+        invitation: withOwnInvitationReply(accountId, extractInvitation(attachments, parsed))
       }
     };
   } catch (error) {
@@ -5084,6 +5087,143 @@ ipcMain.handle('calendar:respondToEvent', async (event, accountId, eventId, resp
     return { success: true, response };
   } catch (err) {
     console.error('[Einladung] Antwort fehlgeschlagen:', err.message);
+    return { success: false, error: err.message };
+  }
+});
+
+// ─── Einladung per iMIP beantworten (v8.1) ──────────────────────────────────
+//
+// IMAP-Konten haben kein Kalender-Backend, das eine Zu-/Absage verbuchen
+// könnte. Der Standardweg der Mailwelt ist eine Antwortmail an den Organisator
+// mit einem text/calendar-Teil METHOD:REPLY (RFC 5546/6047) — Exchange/Outlook,
+// Google Calendar, iCloud und Thunderbird tragen damit den Teilnehmerstatus
+// ein. Die gesendete Antwort wird lokal gemerkt, damit die Karte beim
+// nächsten Öffnen «Du hast zugesagt» zeigt.
+
+const INVITATION_REPLIES_KEY = 'invitationReplies';
+const INVITATION_REPLIES_MAX = 500;
+
+function invitationReplyKey(accountId, uid) {
+  return `${accountId}|${uid}`;
+}
+
+function getInvitationReply(accountId, uid) {
+  if (!accountId || !uid) return null;
+  try {
+    return store.get(INVITATION_REPLIES_KEY, {})[invitationReplyKey(accountId, uid)] || null;
+  } catch (_) { return null; }
+}
+
+function rememberInvitationReply(accountId, uid, entry) {
+  try {
+    const all = store.get(INVITATION_REPLIES_KEY, {});
+    all[invitationReplyKey(accountId, uid)] = entry;
+    // Nicht unbegrenzt wachsen lassen — älteste Einträge zuerst verwerfen
+    const keys = Object.keys(all);
+    if (keys.length > INVITATION_REPLIES_MAX) {
+      keys.sort((a, b) => (all[a].sentAt || 0) - (all[b].sentAt || 0))
+        .slice(0, keys.length - INVITATION_REPLIES_MAX)
+        .forEach(k => { delete all[k]; });
+    }
+    store.set(INVITATION_REPLIES_KEY, all);
+  } catch (err) {
+    console.error('[Einladung] Antwort konnte nicht gemerkt werden:', err.message);
+  }
+}
+
+// Geparste Einladung um den eigenen Antwortstatus ergänzen (nur IMAP; bei
+// Graph kommt er vom Kalendereintrag). Eine neuere SEQUENCE der Einladung
+// macht die alte Antwort ungültig — dann wieder «offen».
+function withOwnInvitationReply(accountId, invitation) {
+  if (!invitation || invitation.myResponse) return invitation;
+  const reply = getInvitationReply(accountId, invitation.uid);
+  if (!reply) return invitation;
+  if ((invitation.sequence || 0) > (reply.sequence || 0)) return invitation;
+  return { ...invitation, myResponse: reply.partstat, myResponseAt: reply.sentAt };
+}
+
+// Alle Adressen, unter denen dieses Konto Einladungen empfangen kann
+function ownAddressesOf(account) {
+  return [
+    account?.smtp?.fromEmail, account?.smtp?.username,
+    account?.imap?.username, account?.email, account?.microsoft?.email
+  ].filter(v => typeof v === 'string' && v.includes('@'));
+}
+
+ipcMain.handle('calendar:replyInvitation', async (event, accountId, payload = {}) => {
+  const account = getAccountById(accountId);
+  if (!account) return { success: false, error: 'Konto nicht gefunden' };
+  if (account.type === 'microsoft') return { success: false, error: 'Microsoft-365-Konten antworten über den Kalender (calendar:respondToEvent)' };
+  if (!account.smtp?.host) return { success: false, error: 'Für dieses Konto ist kein SMTP-Server eingerichtet' };
+
+  const { invitation, response, messageId, comment } = payload;
+  if (!invitation) return { success: false, error: 'Keine Einladung übergeben' };
+
+  try {
+    const own = ownAddressesOf(account);
+    const me = findOwnAttendee(invitation, own);
+    const attendeeEmail = me?.email || account.smtp.fromEmail || account.smtp.username;
+    const attendeeName = (me?.name && me.name !== me.email ? me.name : '') || account.displayName || '';
+    const reply = buildInvitationReply({
+      invitation, response, attendeeEmail, attendeeName,
+      comment: typeof comment === 'string' ? comment.slice(0, 500) : ''
+    });
+
+    const { transporter, fromEmail } = getSmtpTransporterForAccount(account);
+    const orgName = invitation.organizer.name && invitation.organizer.name !== invitation.organizer.email
+      ? invitation.organizer.name.replace(/["\\\r\n]/g, '') : '';
+    const to = orgName ? `"${orgName}" <${invitation.organizer.email}>` : invitation.organizer.email;
+    const who = attendeeName || attendeeEmail;
+    const when = invitation.start
+      ? new Date(invitation.start).toLocaleString('de-CH', { dateStyle: 'full', timeStyle: invitation.allDay ? undefined : 'short' })
+      : '';
+    const text = `${who} hat die Einladung «${invitation.summary || '(Kein Titel)'}» ${reply.verb}.`
+      + (when ? `\n\nTermin: ${when}` : '')
+      + (comment ? `\n\n${comment}` : '')
+      + '\n\nDiese Antwort wurde mit CoreMail Desktop gesendet.';
+    const esc = (v) => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const html = `<p>${esc(who)} hat die Einladung <strong>${esc(invitation.summary || '(Kein Titel)')}</strong> ${esc(reply.verb)}.</p>`
+      + (when ? `<p>Termin: ${esc(when)}</p>` : '')
+      + (comment ? `<p>${esc(comment).replace(/\n/g, '<br>')}</p>` : '')
+      + '<p style="color:#888;font-size:12px">Diese Antwort wurde mit CoreMail Desktop gesendet.</p>';
+
+    const mailOptions = {
+      from: fromEmail,
+      to,
+      subject: reply.subject,
+      text,
+      html,
+      // text/calendar als Alternative (so lesen es Exchange/Google) + .ics-Anhang
+      // als Fallback für Clients, die nur Anhänge auswerten
+      alternatives: [{
+        contentType: `text/calendar; charset=utf-8; method=REPLY`,
+        content: reply.ics,
+        contentTransferEncoding: 'base64'
+      }],
+      attachments: [{
+        filename: 'antwort.ics',
+        contentType: 'application/ics; method=REPLY',
+        content: reply.ics
+      }],
+      ...(messageId && { inReplyTo: messageId, references: messageId })
+    };
+
+    const sendInfo = await transporter.sendMail(mailOptions);
+    saveToSentFolder(account, mailOptions, reply.subject, sendInfo?.messageId);
+
+    rememberInvitationReply(accountId, invitation.uid, {
+      partstat: reply.partstat,
+      sequence: invitation.sequence || 0,
+      sentAt: Date.now(),
+      to: invitation.organizer.email
+    });
+    addLogEntry('email_sent', `Einladung ${reply.verb}: ${invitation.summary || '(Kein Titel)'}`,
+      `An: ${invitation.organizer.email}\nKonto: ${account.name || accountId}`);
+
+    return { success: true, response, partstat: reply.partstat };
+  } catch (err) {
+    console.error('[Einladung] iMIP-Antwort fehlgeschlagen:', err.message);
+    addLogEntry('error', 'Einladungsantwort konnte nicht gesendet werden', err.message);
     return { success: false, error: err.message };
   }
 });

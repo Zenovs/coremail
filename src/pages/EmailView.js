@@ -662,6 +662,7 @@ const EmailView = ({ email, onBack, onReply, onReplyAll, onForward, currentFolde
             <InvitationCard
               invitation={fullEmail.invitation}
               account={getActiveAccount?.()}
+              messageId={fullEmail.messageId || null}
               icsAttachment={calendarAttachment}
               icsState={calendarAttachment ? (downloadProgress[calendarAttachment.index] === 'downloading' ? 'saving' : downloadProgress[calendarAttachment.index]) : null}
               onSaveIcs={() => calendarAttachment && downloadAttachment(calendarAttachment, calendarAttachment.index, false)}

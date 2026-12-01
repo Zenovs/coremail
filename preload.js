@@ -186,4 +186,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // v7.2.0: Meeting-Einladungen beantworten / in den Kalender übernehmen
   calendarRespondToEvent: (accountId, eventId, response, options) => ipcRenderer.invoke('calendar:respondToEvent', accountId, eventId, response, options),
   calendarImportInvitation: (accountId, invitation) => ipcRenderer.invoke('calendar:importInvitation', accountId, invitation),
+  // v8.1: Zu-/Absage per iMIP-Antwortmail (IMAP-Konten)
+  calendarReplyInvitation: (accountId, payload) => ipcRenderer.invoke('calendar:replyInvitation', accountId, payload),
 });

@@ -77,7 +77,7 @@ const METHOD_BADGE = {
   PUBLISH: { label: 'Termin',    className: 'bg-accent/15 text-accent border-accent/30' }
 };
 
-export default function InvitationCard({ invitation, account, icsAttachment, onSaveIcs, onOpenIcs, icsState }) {
+export default function InvitationCard({ invitation, account, icsAttachment, onSaveIcs, onOpenIcs, icsState, messageId = null }) {
   const { currentTheme } = useTheme();
   const c = currentTheme.colors;
   const [showDetails, setShowDetails] = useState(false);
@@ -86,7 +86,12 @@ export default function InvitationCard({ invitation, account, icsAttachment, onS
   const [answered, setAnswered] = useState(null);
 
   const isGraphAccount = account?.type === 'microsoft';
-  const canRespond = isGraphAccount && !!invitation?.eventId && invitation?.method === 'REQUEST';
+  const canRespondGraph = isGraphAccount && !!invitation?.eventId && invitation?.method === 'REQUEST';
+  // v8.1: IMAP-Konten antworten per iMIP-Mail (METHOD:REPLY) an den Organisator —
+  // der Standardweg, den Exchange/Outlook, Google und Co. verbuchen.
+  const canRespondImip = !isGraphAccount && !!account?.id && invitation?.method === 'REQUEST'
+    && !invitation?.isCancelled && !!invitation?.organizer?.email && !!invitation?.uid;
+  const canRespond = canRespondGraph || canRespondImip;
   const canImport = isGraphAccount && !invitation?.eventId && !!invitation?.start && !invitation?.isCancelled;
 
   const badge = METHOD_BADGE[invitation?.method] || METHOD_BADGE.PUBLISH;
@@ -101,10 +106,20 @@ export default function InvitationCard({ invitation, account, icsAttachment, onS
     setBusy(response);
     setResult(null);
     try {
-      const res = await window.electronAPI.calendarRespondToEvent(account.id, invitation.eventId, response, {});
+      const res = canRespondGraph
+        ? await window.electronAPI.calendarRespondToEvent(account.id, invitation.eventId, response, {})
+        : await window.electronAPI.calendarReplyInvitation(account.id, { invitation, response, messageId });
       if (res?.success) {
         setAnswered(response === 'accept' ? 'ACCEPTED' : response === 'decline' ? 'DECLINED' : 'TENTATIVE');
-        setResult({ ok: true, message: 'Antwort gesendet und im Kalender eingetragen.' });
+        const orga = invitation.organizer?.name && invitation.organizer.name !== invitation.organizer.email
+          ? `${invitation.organizer.name} (${invitation.organizer.email})`
+          : invitation.organizer?.email;
+        setResult({
+          ok: true,
+          message: canRespondGraph
+            ? 'Antwort gesendet und im Kalender eingetragen.'
+            : `Antwort an ${orga} gesendet.${icsAttachment ? ' Den Termin selbst trägst du über «Im Kalender-Programm öffnen» ein.' : ''}`
+        });
       } else {
         setResult({ ok: false, message: res?.error || 'Antwort konnte nicht gesendet werden.' });
       }
@@ -275,12 +290,18 @@ export default function InvitationCard({ invitation, account, icsAttachment, onS
           </div>
         )}
 
-        {/* IMAP-Konten haben kein Kalender-Backend — sagen, was stattdessen geht */}
-        {!isGraphAccount && invitation.method === 'REQUEST' && !invitation.isCancelled && (
+        {/* IMAP-Konten: Antwort geht als iMIP-Mail an den Organisator; der
+            Kalendereintrag selbst gehört ins Kalender-Programm des Nutzers */}
+        {canRespondImip && !myResponse && (
           <p className={`mt-3 text-xs ${c.textSecondary}`}>
-            {icsAttachment
-              ? 'Zu- und Absagen direkt aus CoreMail gibt es nur für Microsoft-365-Konten. Öffne die Einladung in deinem Kalender-Programm oder antworte dem Organisator per Mail.'
-              : 'Zu- und Absagen direkt aus CoreMail gibt es nur für Microsoft-365-Konten. Antworte dem Organisator per Mail.'}
+            Die Antwort geht per E-Mail an den Organisator und wird dort im Kalender verbucht.
+            {icsAttachment ? ' Den Termin selbst trägst du über «Im Kalender-Programm öffnen» in deinen Kalender ein.' : ''}
+          </p>
+        )}
+        {!isGraphAccount && !canRespondImip && invitation.method === 'REQUEST' && !invitation.isCancelled && (
+          <p className={`mt-3 text-xs ${c.textSecondary}`}>
+            Diese Einladung nennt keinen Organisator mit E-Mail-Adresse — eine Zu- oder Absage aus CoreMail ist deshalb nicht möglich.
+            {icsAttachment ? ' Öffne die Einladung in deinem Kalender-Programm oder antworte dem Absender per Mail.' : ' Antworte dem Absender per Mail.'}
           </p>
         )}
       </div>

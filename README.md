@@ -194,7 +194,7 @@ echo "CoreMail wurde komplett entfernt!"
 - **Microsoft 365 Kalender** — Termine ansehen, erstellen und bearbeiten
 - Direkte Integration mit Microsoft Graph
 - **Meeting-Einladungen lesbar** — Titel, Zeitraum, Ort, Organisator und Teilnehmerliste stehen direkt über der Mail, statt als namenloser Anhang
-- **Zusagen, Vorbehalt, Absagen** — mit einem Klick aus der Mail heraus (Microsoft 365)
+- **Zusagen, Vorbehalt, Absagen** — mit einem Klick aus der Mail heraus. Microsoft 365 verbucht die Antwort direkt im Kalender; IMAP-Konten senden die Standard-Antwortmail (iMIP, METHOD:REPLY), die Outlook/Exchange, Google und Co. verstehen (v8.1)
 - **In den Kalender übernehmen** — Einladungen aus `.ics`-Dateien landen im M365-Kalender
 - **Kalenderdatei öffnen** — `.ics` speichern oder direkt ans Kalender-Programm übergeben (auch bei IMAP-Konten)
 - **Online-Meetings** — Teams-, Zoom-, Meet- und Webex-Links werden erkannt und direkt angeboten

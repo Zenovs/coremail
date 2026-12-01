@@ -297,3 +297,101 @@ test('extractInvitation: kaputter Kalenderteil bricht die Mailansicht nicht', ()
   const atts = normalizeAttachments([{ contentType: 'text/calendar', content: b64('BEGIN:VCALENDAR\r\nkaputt') }]);
   assert.equal(extractInvitation(atts, null), null);
 });
+
+
+// ── buildInvitationReply (iMIP-Antwort, v8.1) ────────────────────────────────
+const { buildInvitationReply, findOwnAttendee, foldIcsLine, icsEscapeText, formatIcsDate } = require('../lib/pure');
+
+test('buildInvitationReply: METHOD:REPLY mit UID, SEQUENCE, Organisator und eigenem PARTSTAT', () => {
+  const inv = parseICalendar(OUTLOOK_ICS);
+  const r = buildInvitationReply({
+    invitation: inv, response: 'accept',
+    attendeeEmail: 'dario@schnyder-werbung.ch', attendeeName: 'Dario',
+    now: new Date('2026-03-30T10:00:00Z')
+  });
+  const lines = r.ics.split('\r\n');
+  assert.equal(r.partstat, 'ACCEPTED');
+  assert.equal(r.subject, 'Zugesagt: Projekt-Update Q2');
+  assert.ok(lines.includes('METHOD:REPLY'));
+  assert.ok(lines.includes('UID:040000008200E00074C5B7101A82E008'));
+  assert.ok(lines.includes('SEQUENCE:0'));
+  assert.ok(lines.includes('DTSTAMP:20260330T100000Z'));
+  assert.ok(lines.includes('ORGANIZER;CN="Muster, Max":mailto:max@firma.ch'));
+  assert.ok(lines.includes('ATTENDEE;CN="Dario";PARTSTAT=ACCEPTED:mailto:dario@schnyder-werbung.ch'));
+  assert.ok(lines.includes('DTSTART:20260401T070000Z'));
+  assert.ok(lines.includes('DTEND:20260401T083000Z'));
+  assert.ok(r.ics.endsWith('END:VCALENDAR\r\n'));
+});
+
+test('buildInvitationReply: Vorbehalt und Absage, Betreff wie Outlook', () => {
+  const inv = parseICalendar(OUTLOOK_ICS);
+  const t1 = buildInvitationReply({ invitation: inv, response: 'tentative', attendeeEmail: 'd@x.ch' });
+  const t2 = buildInvitationReply({ invitation: inv, response: 'decline', attendeeEmail: 'd@x.ch' });
+  assert.equal(t1.partstat, 'TENTATIVE');
+  assert.equal(t1.subject, 'Mit Vorbehalt: Projekt-Update Q2');
+  assert.ok(t1.ics.includes('ATTENDEE;PARTSTAT=TENTATIVE:mailto:d@x.ch'));
+  assert.equal(t2.partstat, 'DECLINED');
+  assert.equal(t2.subject, 'Abgelehnt: Projekt-Update Q2');
+  assert.throws(() => buildInvitationReply({ invitation: inv, response: 'maybe', attendeeEmail: 'd@x.ch' }), /Unbekannte Antwort/);
+});
+
+test('buildInvitationReply: Pflichtdaten — ohne UID/Organisator/eigene Adresse keine Antwort', () => {
+  const inv = parseICalendar(OUTLOOK_ICS);
+  assert.throws(() => buildInvitationReply({ invitation: { ...inv, uid: null }, response: 'accept', attendeeEmail: 'd@x.ch' }), /UID/);
+  assert.throws(() => buildInvitationReply({ invitation: { ...inv, organizer: null }, response: 'accept', attendeeEmail: 'd@x.ch' }), /Organisator/);
+  assert.throws(() => buildInvitationReply({ invitation: inv, response: 'accept', attendeeEmail: '' }), /eigene E-Mail/i);
+});
+
+test('buildInvitationReply: Ganztagestermin, RECURRENCE-ID und Sonderzeichen', () => {
+  const inv = {
+    uid: 'abc-1', sequence: 3, summary: 'Jahresplanung; Teil 1, Zürich',
+    organizer: { name: 'orga@firma.ch', email: 'orga@firma.ch' },
+    start: '2026-05-01', end: '2026-05-02', allDay: true,
+    recurrenceId: { value: '20260501', params: { VALUE: 'DATE' } }
+  };
+  const r = buildInvitationReply({ invitation: inv, response: 'accept', attendeeEmail: 'me@x.ch', comment: 'Komme später,\nbis 10 Uhr' });
+  const lines = r.ics.split('\r\n');
+  assert.ok(lines.includes('ORGANIZER:mailto:orga@firma.ch'));
+  assert.ok(lines.includes('ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@x.ch'));
+  assert.ok(lines.includes('SEQUENCE:3'));
+  assert.ok(lines.includes('RECURRENCE-ID;VALUE=DATE:20260501'));
+  assert.ok(lines.includes('DTSTART;VALUE=DATE:20260501'));
+  assert.ok(lines.includes('DTEND;VALUE=DATE:20260502'));
+  assert.ok(lines.includes('SUMMARY:Jahresplanung\; Teil 1\\, Zürich'));
+  assert.ok(lines.includes('COMMENT:Komme später\\,\\nbis 10 Uhr'));
+  // Die Antwort muss sich mit dem eigenen Parser wieder lesen lassen
+  const back = parseICalendar(r.ics);
+  assert.equal(back.method, 'REPLY');
+  assert.equal(back.uid, 'abc-1');
+  assert.equal(back.attendees[0].partstat, 'ACCEPTED');
+  assert.equal(back.summary, 'Jahresplanung; Teil 1, Zürich');
+});
+
+test('foldIcsLine: faltet lange Zeilen bei 75 Oktetten, ohne UTF-8 zu zerreissen', () => {
+  const long = 'DESCRIPTION:' + 'ü'.repeat(100);
+  const folded = foldIcsLine(long);
+  for (const l of folded.split('\r\n')) assert.ok(Buffer.byteLength(l, 'utf8') <= 75, `Zeile zu lang: ${Buffer.byteLength(l, 'utf8')}`);
+  assert.equal(folded.split('\r\n').slice(1).every(l => l.startsWith(' ')), true);
+  // Entfalten stellt den Ursprung wieder her
+  assert.equal(folded.replace(/\r\n /g, ''), long);
+  assert.equal(foldIcsLine('kurz'), 'kurz');
+});
+
+test('icsEscapeText / formatIcsDate: Randfälle', () => {
+  assert.equal(icsEscapeText('a;b,c\\d\ne'), 'a\;b\\,c\\\\d\\ne');
+  assert.equal(icsEscapeText(null), '');
+  assert.deepEqual(formatIcsDate('2026-05-01'), { value: '20260501', params: ';VALUE=DATE' });
+  assert.equal(formatIcsDate('2026-04-01T07:00:00.000Z').value, '20260401T070000Z');
+  assert.equal(formatIcsDate('kein datum'), null);
+  assert.equal(formatIcsDate(null), null);
+});
+
+test('findOwnAttendee: findet die eigene Adresse unabhängig von Gross-/Kleinschreibung', () => {
+  const inv = parseICalendar(OUTLOOK_ICS);
+  const me = findOwnAttendee(inv, ['Dario@Schnyder-Werbung.ch']);
+  assert.equal(me?.email, 'dario@schnyder-werbung.ch');
+  assert.equal(me?.name, 'Dario');
+  assert.equal(findOwnAttendee(inv, ['niemand@x.ch']), null);
+  assert.equal(findOwnAttendee(inv, []), null);
+  assert.equal(findOwnAttendee(null, ['x@y.ch']), null);
+});
