@@ -3167,6 +3167,14 @@ ipcMain.handle('imap:archiveEmail', async (event, accountId, uid, folder = 'INBO
   return moveToSpecialImapFolder(accountId, uid, folder, 'archive');
 });
 
+// v8.2.1: Graph 404 (ErrorItemNotFound) beim Löschen/Verschieben heisst:
+// die Mail existiert im Postfach nicht mehr (z.B. auf anderem Gerät gelöscht
+// oder bereits verschoben). Das Ziel ist damit erreicht — die UI entfernt sie
+// lokal, statt eine Fehlermeldung zu zeigen.
+function isGraphNotFound(error) {
+  return /^Graph 404\b/.test(error?.message || '') || /ErrorItemNotFound/.test(error?.message || '');
+}
+
 // Graph: Papierkorb/Archiv über Well-Known-Folder-Namen — deleteditems bzw.
 // archive funktionieren direkt als destinationId beim /move-Aufruf.
 ipcMain.handle('graph:trashEmail', async (event, accountId, messageId) => {
@@ -3176,6 +3184,10 @@ ipcMain.handle('graph:trashEmail', async (event, accountId, messageId) => {
     });
     return { success: true, newId: result?.id, destFolder: 'deleteditems' };
   } catch (error) {
+    if (isGraphNotFound(error)) {
+      console.warn('[Graph] trashEmail: Mail nicht mehr vorhanden —', String(messageId).slice(0, 24));
+      return { success: true, alreadyGone: true };
+    }
     console.error('[Graph] trashEmail:', error.message);
     return { success: false, error: error.message };
   }
@@ -3188,6 +3200,10 @@ ipcMain.handle('graph:archiveEmail', async (event, accountId, messageId) => {
     });
     return { success: true, newId: result?.id, destFolder: 'archive' };
   } catch (error) {
+    if (isGraphNotFound(error)) {
+      console.warn('[Graph] archiveEmail: Mail nicht mehr vorhanden —', String(messageId).slice(0, 24));
+      return { success: true, alreadyGone: true };
+    }
     console.error('[Graph] archiveEmail:', error.message);
     return { success: false, error: error.message };
   }
@@ -4265,6 +4281,10 @@ ipcMain.handle('graph:deleteEmail', async (event, accountId, messageId) => {
     await graphRequest(accountId, 'DELETE', `/me/messages/${messageId}`);
     return { success: true };
   } catch (error) {
+    if (isGraphNotFound(error)) {
+      console.warn('[Graph] deleteEmail: Mail nicht mehr vorhanden —', String(messageId).slice(0, 24));
+      return { success: true, alreadyGone: true };
+    }
     console.error('[Graph] deleteEmail:', error.message);
     return { success: false, error: error.message };
   }

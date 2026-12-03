@@ -716,6 +716,12 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
   const fetchVersionRef = useRef(0);
   // v4.5.6: Version counter to prevent stale loadFolders from overwriting current account's folders
   const folderLoadVersionRef = useRef(0);
+  // v8.2.1: Aktuelle Ansicht (Konto|Ordner) — asynchrone Antworten (Sync,
+  // Nachladen, Aktionen) prüfen nach dem await, ob die Ansicht noch dieselbe
+  // ist. Sonst landeten Mails des alten Kontos in der Liste des neuen Kontos
+  // (und ein Löschen darauf scheiterte mit Graph 404 ErrorItemNotFound).
+  const viewKeyRef = useRef(null);
+  viewKeyRef.current = `${activeAccountId}|${currentFolder}`;
   // Scrollable email list container ref (for keyboard-nav scroll)
   const emailScrollRef = useRef(null);
   const c = currentTheme.colors;
@@ -923,12 +929,15 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     if (!draggedEmail || targetFolder === currentFolder) return;
     const email = draggedEmail;
     setDraggedEmail(null);
+    const viewKey = viewKeyRef.current;
     setEmails(prev => prev.filter(e => e.uid !== email.uid)); // optimistic remove
+    // Rollback nur, wenn die Ansicht noch dieselbe ist (v8.2.1)
+    const rollback = () => { if (viewKeyRef.current === viewKey) setEmails(prev => [email, ...prev]); };
     try {
       const result = await MailApi.move(getActiveAccount(), email.uid, currentFolder, targetFolder);
-      if (!result?.success) setEmails(prev => [email, ...prev]); // rollback
+      if (!result?.success) rollback();
     } catch {
-      setEmails(prev => [email, ...prev]); // rollback
+      rollback();
     }
   }, [draggedEmail, currentFolder, activeAccountId, getActiveAccount]);
 
@@ -1041,17 +1050,22 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
   // until all are loaded or aborted (account/folder change).
   // Tracks full running list locally so cache + IndexedDB stay up-to-date,
   // meaning a later account switch restores all emails instantly.
-  const startBackgroundLoading = useCallback(async (startOffset, accountId, folder, initialEmails, isGraph = false) => {
+  const startBackgroundLoading = useCallback(async (startOffset, accountId, folder, initialEmails, isGraph = false, fetchVersion = fetchVersionRef.current) => {
     let offset = startOffset;
     let runningList = [...initialEmails]; // full list so far (for cache/DB saves)
+    // v8.2.1: bgLoadAbortRef ist global — ein neuer Fetch (anderes Konto)
+    // setzt es wieder auf false, bevor die alte Schleife es sieht. Der
+    // Versionsvergleich beendet die alte Schleife zuverlässig.
+    const aborted = () => bgLoadAbortRef.current || fetchVersionRef.current !== fetchVersion;
+    let completed = false;
 
     while (true) {
-      if (bgLoadAbortRef.current) break;
+      if (aborted()) break;
 
       // Small pause between batches to avoid hammering the server
       await new Promise(resolve => setTimeout(resolve, 2000));
 
-      if (bgLoadAbortRef.current) break;
+      if (aborted()) break;
       if (!window.electronAPI) break;
 
       try {
@@ -1064,7 +1078,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
           result = await window.electronAPI.fetchEmailsFromFolder(accountId, folder, { limit: 50, offset });
         }
 
-        if (bgLoadAbortRef.current || !result.success) break;
+        if (aborted() || !result.success) break;
 
         if (result.emails.length > 0) {
           const existingUids = new Set(runningList.map(e => e.uid));
@@ -1083,7 +1097,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
         }
 
         setHasMore(result.hasMore || false);
-        if (!result.hasMore) break;
+        if (!result.hasMore) { completed = true; break; }
       } catch (e) {
         console.error('[BgLoad] Error:', e);
         break;
@@ -1091,8 +1105,10 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     }
 
     // Perf: single IndexedDB write after all batches are done (not per batch)
+    // v8.2.1: nur wenn die Schleife regulär fertig wurde — eine abgebrochene
+    // Schleife hält evtl. einen veralteten Stand (z.B. inzwischen gelöschte Mails)
     const localStorageEnabled = localStorage.getItem('emailSettings.localStorageEnabled') !== 'false';
-    if (localStorageEnabled && runningList.length > 0) {
+    if (completed && localStorageEnabled && runningList.length > 0) {
       saveEmailsToIndexedDB(accountId, folder, runningList);
     }
   }, []); // no deps — uses ref for abort, params passed explicitly
@@ -1191,6 +1207,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       const cached = emailCache.get(cacheKey);
       if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
         setEmails(cached.data);
+        emailsRef.current = cached.data;
         setHasMore(cached.hasMore);
         setLoading(false);
         if (cached.data.length > 0) {
@@ -1211,6 +1228,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       if (localData && localData.emails?.length > 0) {
         existingEmails = localData.emails;
         setEmails(existingEmails);
+        emailsRef.current = existingEmails;
         setLoading(false);
         loadEmailPreview(existingEmails[0].uid);
 
@@ -1233,6 +1251,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       if (isGraphAccount()) {
         // v2.9.0: Microsoft Graph fetch
         result = await window.electronAPI.fetchGraphEmails(activeAccountId, { folder: currentFolder, limit: 50, skip: 0 });
+        if (isStale()) return;
         if (result?.error === 'TOKEN_EXPIRED') {
           setError('Microsoft-Token abgelaufen. Bitte Konto erneut verbinden (Einstellungen → Kontenverwaltung).');
           setLoading(false);
@@ -1269,13 +1288,14 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
 
         if (isStale()) return; // v7.0: Konto/Modus wurde inzwischen gewechselt
         setEmails(finalEmails);
+        emailsRef.current = finalEmails;
         setHasMore(result.hasMore || false);
         setBgLoadOffset(finalEmails.length);
 
         // Start background loading if server has more than we have locally
         if (result.hasMore) {
           bgLoadAbortRef.current = false;
-          startBackgroundLoading(finalEmails.length, activeAccountId, currentFolder, finalEmails, isGraphAccount());
+          startBackgroundLoading(finalEmails.length, activeAccountId, currentFolder, finalEmails, isGraphAccount(), myFetchVersion);
         }
 
         // Update memory cache
@@ -1295,13 +1315,13 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
         } else {
           setSelectedEmail(null);
         }
-      } else {
+      } else if (!isStale()) {
         setError(result.error);
       }
     } catch (e) {
-      setError(e.message);
+      if (!isStale()) setError(e.message);
     }
-    setLoading(false);
+    if (!isStale()) setLoading(false);
   // Hinweis: loadEmailPreview ist bewusst NICHT in den Deps — es ist erst
   // weiter unten definiert (TDZ im Deps-Array beim ersten Render).
   }, [activeAccountId, currentFolder, getCacheKey, allMode, accounts]);
@@ -1311,6 +1331,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     if (!window.electronAPI || !activeAccountId || loadingMore || !hasMore) return;
 
     setLoadingMore(true);
+    const viewKey = viewKeyRef.current;
     try {
       let result;
       if (isGraphAccount()) {
@@ -1327,7 +1348,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
         });
       }
       
-      if (result.success) {
+      if (result.success && viewKeyRef.current === viewKey) {
         // Deduplicate: only append emails not already in the list
         const existingUids = new Set(emails.map(e => e.uid));
         const newOnes = result.emails.filter(e => !existingUids.has(e.uid));
@@ -1353,6 +1374,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
   // v2.9.8: Also updates seen-status from server + persists to cache/IndexedDB
   const syncEmails = useCallback(async () => {
     if (!window.electronAPI || !activeAccountId) return;
+    const viewKey = viewKeyRef.current;
     try {
       let freshResult;
       if (isGraphAccount()) {
@@ -1362,7 +1384,8 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       } else {
         freshResult = await window.electronAPI.fetchEmailsFromFolder(activeAccountId, currentFolder, { limit: 50, offset: 0 });
       }
-      if (freshResult?.success) {
+      // v8.2.1: Antwort verwerfen, wenn inzwischen Konto/Ordner gewechselt wurde
+      if (freshResult?.success && viewKeyRef.current === viewKey) {
         const localStorageEnabled = localStorage.getItem('emailSettings.localStorageEnabled') !== 'false';
         setEmails(prev => {
           const serverUids = new Set(freshResult.emails.map(e => e.uid));
@@ -1414,6 +1437,8 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     // useCache=true: zeigt Memory-Cache oder IndexedDB sofort an, kein erneuter Download nötig
     // Mails bleiben leer bis Cache geladen ist (kein falsches Konto sichtbar, da Cache-Key accountId enthält)
     setEmails([]);
+    emailsRef.current = [];
+    previewRequestIdRef.current = null; // laufende Vorschau des alten Kontos verwerfen
     if (currentFolderRef.current === 'INBOX') {
       lastFetchKeyRef.current = null; // Folder-Effekt feuert gleich → fetchen lassen
     } else {
@@ -1431,6 +1456,10 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     lastFetchKeyRef.current = key;
     setSelectedIndex(0);
     setSelectedEmail(null);
+    // v8.2.1: Mehrfachauswahl gehört zur alten Ansicht — sonst löschte
+    // "Auswahl löschen" UIDs des vorherigen Kontos im neuen Konto (Graph 404)
+    setSelectedUids(new Set());
+    setShowDeleteConfirm(false);
     fetchEmails(true);
   }, [activeAccountId, currentFolder, fetchEmails]);
 
@@ -1587,7 +1616,10 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     if (!window.electronAPI || !activeAccountId) return;
 
     // Race guard: discard responses for any earlier request
-    previewRequestIdRef.current = uid;
+    // v8.2.1: Token statt nur uid — IMAP-UIDs kollidieren zwischen Konten,
+    // eine späte Antwort des alten Kontos durfte sonst die Vorschau füllen.
+    const requestId = `${viewKeyRef.current}|${uid}|${Date.now()}|${Math.random()}`;
+    previewRequestIdRef.current = requestId;
 
     // v7.0: konto-bewusst — im Alle-Konten-Modus trägt die Mail ihr Konto
     // selbst (__accId) und die Original-UID (origUid), Ordner ist dort INBOX.
@@ -1618,7 +1650,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     try {
       const result = await MailApi.fetchOne(acc, fetchUid, folder);
       // Only apply result if this is still the latest request
-      if (previewRequestIdRef.current === uid) {
+      if (previewRequestIdRef.current === requestId) {
         if (result?.success) {
           // Listen-Identität (zusammengesetzte uid, Konto-Infos) beibehalten
           const enriched = mailObj?.__accId
@@ -1637,11 +1669,11 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       }
     } catch (e) {
       console.error('Error loading email preview', e);
-      if (previewRequestIdRef.current === uid) {
+      if (previewRequestIdRef.current === requestId) {
         setPreviewError({ uid, message: e.message || 'E-Mail konnte nicht geladen werden' });
       }
     }
-    if (previewRequestIdRef.current === uid) {
+    if (previewRequestIdRef.current === requestId) {
       setLoadingPreview(false);
     }
   }, [activeAccountId, currentFolder, accountFor]);
@@ -1651,6 +1683,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     if (!window.electronAPI || !activeAccountId) return;
 
     setActionLoading(`read-${uid}`);
+    const viewKey = viewKeyRef.current;
     try {
       // v7.0: konto-bewusst (Alle-Konten-Modus)
       const mailObj = emailsRef.current.find(e => e.uid === uid);
@@ -1660,7 +1693,9 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
         !currentSeen,
         mailObj?.__accId ? (mailObj.__folder || 'INBOX') : currentFolder
       );
-      if (result.success) {
+      if (result.success && viewKeyRef.current !== viewKey) {
+        emailCache.delete(getCacheKey(activeAccountId, currentFolder));
+      } else if (result.success) {
         const newEmails = emailsRef.current.map(e =>
           e.uid === uid ? { ...e, seen: !currentSeen } : e
         );
@@ -1805,6 +1840,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     if (!window.electronAPI || !activeAccountId) return;
 
     setActionLoading(`delete-${uid}`);
+    const viewKey = viewKeyRef.current;
     try {
       // v6.11.0: Undo braucht das Mail-Objekt (messageId) VOR dem Entfernen
       // v7.0: konto-bewusst (Alle-Konten-Modus)
@@ -1816,7 +1852,13 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       const result = inTrash
         ? await MailApi.deletePermanent(acc, actionUid, actionFolder)
         : await MailApi.trash(acc, actionUid, actionFolder);
-      if (result.success) {
+      if (result.success && viewKeyRef.current !== viewKey) {
+        // v8.2.1: Inzwischen Konto/Ordner gewechselt — nur die Caches der
+        // Ursprungsansicht bereinigen, die aktuelle Liste nicht anfassen.
+        await removeEmailFromIndexedDB(acc?.id || activeAccountId, actionFolder, actionUid);
+        emailCache.delete(getCacheKey(activeAccountId, currentFolder));
+        if (mailObj?.__accId) emailCache.delete(getCacheKey(mailObj.__accId, actionFolder));
+      } else if (result.success) {
         // Stop background loader immediately so it can't write the deleted email back
         bgLoadAbortRef.current = true;
 
@@ -1848,8 +1890,12 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
           setSelectedEmail(null);
         }
 
+        // v8.2.1: Mail existierte auf dem Server nicht mehr (z.B. auf einem
+        // anderen Gerät gelöscht) — lokal entfernt, kein Fehler.
+        if (result.alreadyGone) {
+          setActionToast('E-Mail war bereits gelöscht oder verschoben');
+        } else if (!inTrash) {
         // v6.11.0: Undo-Toast — verschobene Mail lässt sich zurückholen
-        if (!inTrash) {
           const undoable = MailApi.isGraph(acc) ? !!result.newId : !!mailObj?.messageId;
           setActionToast({
             text: 'In den Papierkorb verschoben',
@@ -1875,6 +1921,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     if (!window.electronAPI || !activeAccountId) return;
 
     setActionLoading(`archive-${uid}`);
+    const viewKey = viewKeyRef.current;
     try {
       // v7.0: konto-bewusst (Alle-Konten-Modus)
       const mailObj = emailsRef.current.find(e => e.uid === uid);
@@ -1882,7 +1929,12 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       const actionUid = mailObj?.origUid ?? uid;
       const actionFolder = mailObj?.__accId ? (mailObj.__folder || 'INBOX') : currentFolder;
       const result = await MailApi.archive(acc, actionUid, actionFolder);
-      if (result.success) {
+      if (result.success && viewKeyRef.current !== viewKey) {
+        // v8.2.1: siehe handleDelete — Ansicht gewechselt, nur Caches bereinigen
+        await removeEmailFromIndexedDB(acc?.id || activeAccountId, actionFolder, actionUid);
+        emailCache.delete(getCacheKey(activeAccountId, currentFolder));
+        if (mailObj?.__accId) emailCache.delete(getCacheKey(mailObj.__accId, actionFolder));
+      } else if (result.success) {
         bgLoadAbortRef.current = true;
         const newEmails = emailsRef.current.filter(e => e.uid !== uid);
         setEmails(newEmails);
@@ -2049,8 +2101,21 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     // Pause background sync to prevent deleted emails from reappearing
     bgLoadAbortRef.current = true;
     setBulkDeleting(true);
-    const uidsToDelete = Array.from(selectedUids);
+    // v8.2.1: nur UIDs, die in der aktuellen Liste wirklich existieren
+    const uidsToDelete = Array.from(selectedUids).filter(uid => emailsRef.current.some(e => e.uid === uid));
     let deletedCount = 0;
+    const viewKey = viewKeyRef.current;
+    // v8.2.1: Konto/Ordner/UID je Mail VOR dem await festhalten — danach kann
+    // emailsRef bereits die Liste eines anderen Kontos enthalten.
+    const targets = new Map(uidsToDelete.map(uid => {
+      const mailObj = emailsRef.current.find(e => e.uid === uid);
+      return [uid, {
+        acc: accountFor(mailObj),
+        accId: mailObj?.__accId || activeAccountId,
+        actionUid: mailObj?.origUid ?? uid,
+        actionFolder: mailObj?.__accId ? (mailObj.__folder || 'INBOX') : currentFolder,
+      }];
+    }));
     
     try {
       // Perf: delete all emails in parallel instead of sequentially
@@ -2071,10 +2136,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       }
       const deleteResults = await Promise.allSettled(
         uidsToDelete.map(uid => {
-          const mailObj = emailsRef.current.find(e => e.uid === uid);
-          const acc = accountFor(mailObj);
-          const actionUid = mailObj?.origUid ?? uid;
-          const actionFolder = mailObj?.__accId ? (mailObj.__folder || 'INBOX') : currentFolder;
+          const { acc, actionUid, actionFolder } = targets.get(uid);
           return inTrash
             ? MailApi.deletePermanent(acc, actionUid, actionFolder)
             : MailApi.trash(acc, actionUid, actionFolder);
@@ -2089,17 +2151,29 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       await Promise.all(
         successUids.map(uid => {
           // v7.0: konto-bewusst (Alle-Konten-Modus)
-          const mailObj = emailsRef.current.find(e => e.uid === uid);
-          return removeEmailFromIndexedDB(
-            mailObj?.__accId || activeAccountId,
-            mailObj?.__accId ? (mailObj.__folder || 'INBOX') : currentFolder,
-            mailObj?.origUid ?? uid
-          );
+          const { accId, actionFolder, actionUid } = targets.get(uid);
+          return removeEmailFromIndexedDB(accId, actionFolder, actionUid);
         })
       );
-      
-      // Update local state
-      const newEmails = emails.filter(e => !selectedUids.has(e.uid));
+
+      // v8.2.1: Ansicht inzwischen gewechselt — nur Cache der Ursprungsansicht verwerfen
+      if (viewKeyRef.current !== viewKey) {
+        emailCache.delete(getCacheKey(activeAccountId, currentFolder));
+        setBulkDeleting(false);
+        setShowDeleteConfirm(false);
+        return;
+      }
+
+      const failedCount = uidsToDelete.length - successUids.length;
+      if (failedCount > 0) {
+        const firstErr = deleteResults.find(r => r.status === 'rejected' || !r.value?.success);
+        const msg = firstErr?.status === 'rejected' ? firstErr.reason?.message : firstErr?.value?.error;
+        setActionToast(`${failedCount} von ${uidsToDelete.length} E-Mails konnten nicht gelöscht werden${msg ? ': ' + msg : ''}`);
+      }
+
+      // Update local state — nur tatsächlich gelöschte Mails entfernen
+      const successSet = new Set(successUids);
+      const newEmails = emailsRef.current.filter(e => !successSet.has(e.uid));
       setEmails(newEmails);
       
       // Update cache
@@ -2142,6 +2216,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     if (uids.length === 0) { setSelectedUids(new Set()); return; }
 
     setActionLoading('bulk-read');
+    const viewKey = viewKeyRef.current;
     try {
       // v7.0: konto-bewusst pro Mail (Alle-Konten-Modus)
       const results = await Promise.allSettled(
@@ -2158,7 +2233,9 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       const successUids = new Set(uids.filter((_, i) =>
         results[i].status === 'fulfilled' && results[i].value?.success
       ));
-      if (successUids.size > 0) {
+      if (successUids.size > 0 && viewKeyRef.current !== viewKey) {
+        emailCache.delete(getCacheKey(activeAccountId, currentFolder));
+      } else if (successUids.size > 0) {
         const newEmails = emailsRef.current.map(e =>
           successUids.has(e.uid) ? { ...e, seen: true } : e
         );
