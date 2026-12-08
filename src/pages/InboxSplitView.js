@@ -38,6 +38,21 @@ const AVATAR_COLORS = [
   'bg-purple-600', 'bg-pink-600', 'bg-rose-600', 'bg-orange-600',
   'bg-amber-600', 'bg-emerald-600', 'bg-teal-600', 'bg-sky-600'
 ];
+// v8.3.0: Schnellsuche in der Mail-Liste — durchsucht die geladenen Mails
+// nach Absender, Empfänger (An/Cc), Betreff und Vorschautext. Mehrere Wörter
+// müssen alle vorkommen (egal wo), Gross-/Kleinschreibung egal.
+function searchFieldText(v) {
+  if (!v) return '';
+  if (Array.isArray(v)) return v.map(x => (typeof x === 'string' ? x : `${x?.name || ''} ${x?.address || ''}`)).join(' ');
+  if (typeof v === 'object') return `${v.text || ''} ${v.name || ''} ${v.address || ''}`;
+  return String(v);
+}
+function matchesListSearch(email, terms) {
+  const hay = [email.fromName, email.from, email.to, email.cc, email.subject, email.preview, email.__accName]
+    .map(searchFieldText).join(' ').toLowerCase();
+  return terms.every(t => hay.includes(t));
+}
+
 function avatarFor(email) {
   const raw = (email.fromName || email.from || '?').replace(/^["']+|["']+$/g, '').trim();
   // Erste sinnvolle Initiale: nicht von Adressen wie "<x@y>" verwirren
@@ -669,7 +684,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     categories, getAccountsByCategory
   } = useAccounts();
   const accountStats = useAccountStats();
-  const { openSearch } = useSearch();
+  const { openSearch, updateSearchQuery, performSearch } = useSearch();
   // v7.0: Vereinheitlichter Posteingang — '__ALL__' ist ein virtueller Modus,
   // der die INBOX aller Konten zusammenführt. Mails tragen dann __accId/__accName
   // und eine zusammengesetzte uid (`kontoId::uid`), weil IMAP-UIDs zwischen
@@ -774,6 +789,10 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
     });
   };
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
+  // v8.3.0: Schnellsuche im Listenkopf
+  const [listSearchOpen, setListSearchOpen] = useState(false);
+  const [listSearch, setListSearch] = useState('');
+  const listSearchInputRef = useRef(null);
   
   // v2.6.0: Manual sender-based categorization state
   const [manualCategories, setManualCategories] = useState(new Map()); // uid -> category
@@ -1727,6 +1746,8 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
   const filteredEmails = useMemo(() => {
     let list = categoryFilteredEmails;
     if (showUnreadOnly) list = list.filter(email => !email.seen);
+    const terms = listSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length > 0) list = list.filter(email => matchesListSearch(email, terms));
     // v6.6.0: gesnoozte Mails ausblenden (key = "accountId|folder|uid")
     if (snoozedKeys.size > 0 && activeAccountId) {
       // v7.0: konto-bewusst — im Alle-Konten-Modus trägt die Mail ihr Konto
@@ -1734,7 +1755,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       list = list.filter(e => !snoozedKeys.has(`${e.__accId || activeAccountId}|${e.__accId ? (e.__folder || 'INBOX') : currentFolder}|${e.origUid ?? e.uid}`));
     }
     return list;
-  }, [categoryFilteredEmails, showUnreadOnly, snoozedKeys, activeAccountId, currentFolder]);
+  }, [categoryFilteredEmails, showUnreadOnly, listSearch, snoozedKeys, activeAccountId, currentFolder]);
 
   // Pro UID ein stabiles Analyse-Objekt — ein Inline-Spread im Row-Mapping
   // würde die memo()-Prüfung jeder kategorisierten Row bei jedem Render brechen.
@@ -2516,6 +2537,13 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
           setShowShortcutHelp(v => !v);
           return;
         }
+        // v8.3.0: / → Schnellsuche in der Liste
+        if (e.key === '/') {
+          e.preventDefault();
+          setListSearchOpen(true);
+          setTimeout(() => listSearchInputRef.current?.focus(), 0);
+          return;
+        }
         // v8.0: N → Neue E-Mail (wie Outlook/Gmail)
         if ((e.key === 'n' || e.key === 'N') && onNavigate) {
           e.preventDefault();
@@ -2733,7 +2761,34 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       setCategoryFilter(null);
     }
     setShowUnreadOnly(false);
-  }, [currentFolder]);
+    setListSearch('');
+    setListSearchOpen(false);
+  }, [currentFolder, activeAccountId]);
+
+  // v8.3.0: Beim Tippen in der Schnellsuche die Markierung auf der geöffneten
+  // Mail halten. Ist sie kein Treffer, wird keine Zeile markiert (-1) —
+  // sonst wirkte ein fremder Treffer markiert, während die Vorschau noch die
+  // alte Mail zeigt. ↓ springt dann auf den ersten Treffer.
+  useEffect(() => {
+    const list = filteredEmailsRef.current;
+    const idx = selectedEmail ? list.findIndex(m => m.uid === selectedEmail.uid) : -1;
+    setSelectedIndex(idx >= 0 ? idx : (selectedEmail ? -1 : 0));
+  }, [listSearch]); // eslint-disable-line
+
+  const closeListSearch = useCallback(() => {
+    setListSearch('');
+    setListSearchOpen(false);
+  }, []);
+
+  // Enter in der Schnellsuche: zusätzlich das ganze Postfach (Server + Index)
+  // durchsuchen — die Liste kennt nur die bereits geladenen Mails.
+  const searchWholeMailbox = useCallback(() => {
+    const q = listSearch.trim();
+    if (q.length < 2) return;
+    openSearch();
+    updateSearchQuery(q);
+    performSearch(q);
+  }, [listSearch, openSearch, updateSearchQuery, performSearch]);
 
   // v2.4.0: Reset selection when category filter changes
   useEffect(() => {
@@ -3022,7 +3077,8 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
                 ['⌘/Ctrl + Enter', 'Antwort senden'],
                 ['⌘/Ctrl + A', 'Alle auswählen'],
                 ['Esc', 'Auswahl aufheben / schliessen'],
-                ['⌘/Ctrl + K', 'Suche'],
+                ['/', 'In der Liste suchen'],
+                ['⌘/Ctrl + K', 'Suche in allen Mails'],
                 ['?', 'Diese Hilfe'],
               ].map(([key, desc]) => (
                 <React.Fragment key={key}>
@@ -3381,11 +3437,26 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
                 <h2 className={`text-[15px] font-semibold ${c.text} truncate leading-tight`} title={currentFolderName}>{currentFolderName}</h2>
                 <p className={`text-xs ${c.textSecondary} truncate mt-0.5`}>
                   {filteredEmails.length} {filteredEmails.length === 1 ? 'E-Mail' : 'E-Mails'}
-                  {(categoryFilter || showUnreadOnly) && ` von ${emails.length}`}
-                  {!categoryFilter && !showUnreadOnly && unreadCount > 0 && ` · ${unreadCount} ungelesen`}
+                  {(categoryFilter || showUnreadOnly || listSearch.trim()) && ` von ${emails.length}`}
+                  {!categoryFilter && !showUnreadOnly && !listSearch.trim() && unreadCount > 0 && ` · ${unreadCount} ungelesen`}
                 </p>
               </div>
               <div className="flex items-center gap-0.5 flex-shrink-0">
+                <button
+                  onClick={() => {
+                    if (listSearchOpen) closeListSearch();
+                    else {
+                      setListSearchOpen(true);
+                      setTimeout(() => listSearchInputRef.current?.focus(), 0);
+                    }
+                  }}
+                  className={`p-1.5 rounded-md transition-colors ${listSearchOpen ? `${c.selected} ${c.accent}` : `${c.hover} ${c.textSecondary}`}`}
+                  title="In der Liste suchen (/)"
+                  aria-label="In der Liste suchen"
+                  aria-pressed={listSearchOpen}
+                >
+                  <Search size={16} />
+                </button>
                 <button
                   onClick={() => {
                     setShowCheckboxes(!showCheckboxes);
@@ -3417,6 +3488,57 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
                 </button>
               </div>
             </div>
+
+            {listSearchOpen && (
+              <div className="mt-2">
+                <div className={`flex items-center gap-2 h-8 px-2.5 rounded-md border ${c.border} ${c.bgTertiary} focus-within:ring-1 focus-within:ring-accent`}>
+                  <Search size={14} className={`${c.textSecondary} flex-shrink-0`} />
+                  <input
+                    ref={listSearchInputRef}
+                    type="text"
+                    value={listSearch}
+                    onChange={(e) => setListSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        closeListSearch();
+                      } else if (e.key === 'Enter') {
+                        e.preventDefault();
+                        searchWholeMailbox();
+                      } else if (e.key === 'ArrowDown' && filteredEmails.length > 0) {
+                        e.preventDefault();
+                        e.currentTarget.blur();
+                        handleSelectEmail(0);
+                      }
+                    }}
+                    placeholder="Absender, Empfänger, Betreff …"
+                    aria-label="Mails in dieser Liste durchsuchen"
+                    className={`flex-1 min-w-0 bg-transparent text-sm ${c.text} outline-none`}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  {listSearch && (
+                    <button
+                      onClick={() => { setListSearch(''); listSearchInputRef.current?.focus(); }}
+                      className={`inline-flex ${c.textSecondary} hover:opacity-80`}
+                      title="Suche leeren"
+                      aria-label="Suche leeren"
+                    >
+                      <Close size={14} />
+                    </button>
+                  )}
+                </div>
+                {listSearch.trim().length >= 2 && (
+                  <button
+                    onClick={searchWholeMailbox}
+                    className={`mt-1 text-xs ${c.accent} hover:underline`}
+                  >
+                    Im ganzen Postfach suchen <kbd className="cm-kbd ml-0.5">Enter</kbd>
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="mt-2 flex items-center justify-between gap-2">
               <div className={`inline-flex rounded-md border ${c.border} p-0.5 ${c.bgTertiary}`} role="tablist" aria-label="Filter">
@@ -3500,7 +3622,17 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
           >
             {filteredEmails.length === 0 ? (
               <div className={`p-8 text-center ${c.textSecondary}`}>
-                {showUnreadOnly ? (
+                {listSearch.trim() ? (
+                  <div>
+                    <Search size={32} className="mx-auto mb-2 opacity-40" />
+                    <p className="text-sm">Keine Treffer für «{listSearch.trim()}» in den geladenen Mails</p>
+                    {listSearch.trim().length >= 2 && (
+                      <button onClick={searchWholeMailbox} className={`mt-2 text-sm ${c.accent} hover:underline`}>
+                        Im ganzen Postfach suchen
+                      </button>
+                    )}
+                  </div>
+                ) : showUnreadOnly ? (
                   <div>
                     <CheckmarkFilled size={32} className="mx-auto mb-2 text-green-500" />
                     <p className="text-sm">Keine ungelesenen E-Mails</p>
