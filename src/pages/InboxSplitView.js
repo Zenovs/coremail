@@ -38,6 +38,26 @@ const AVATAR_COLORS = [
   'bg-purple-600', 'bg-pink-600', 'bg-rose-600', 'bg-orange-600',
   'bg-amber-600', 'bg-emerald-600', 'bg-teal-600', 'bg-sky-600'
 ];
+// v8.3.1: Gelesen-Status — der Server ist massgebend, damit eine auf einem
+// anderen Gerät (wieder) ungelesen markierte Mail auch hier ungelesen wird.
+// Ausnahme: eine Änderung, die du HIER gerade gemacht hast, gewinnt für kurze
+// Zeit — sonst könnte ein Sync, der vor dem Markieren gestartet wurde, sie
+// mit dem alten Serverstand zurückdrehen. Modul-Ebene, damit es einen
+// Wechsel in die Vollansicht (Unmount der Liste) übersteht.
+const localSeenOverrides = new Map(); // "konto|ordner|uid" -> { seen, ts }
+const SEEN_OVERRIDE_TTL = 2 * 60 * 1000;
+function rememberLocalSeen(key, seen) {
+  localSeenOverrides.set(key, { seen, ts: Date.now() });
+}
+function mergeSeen(key, serverSeen) {
+  const o = localSeenOverrides.get(key);
+  if (o) {
+    if (Date.now() - o.ts < SEEN_OVERRIDE_TTL) return o.seen;
+    localSeenOverrides.delete(key);
+  }
+  return !!serverSeen;
+}
+
 // v8.3.0: Schnellsuche in der Mail-Liste — durchsucht die geladenen Mails
 // nach Absender, Empfänger (An/Cc), Betreff und Vorschautext. Mehrere Wörter
 // müssen alle vorkommen (egal wo), Gross-/Kleinschreibung egal.
@@ -1294,7 +1314,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
           // Server emails with local seen-status preserved
           const mergedServer = result.emails.map(e => {
             const cached = existingByUid.get(e.uid);
-            return cached ? { ...e, seen: cached.seen } : e;
+            return cached ? { ...e, seen: mergeSeen(`${activeAccountId}|${currentFolder}|${e.uid}`, e.seen) } : e;
           });
 
           // Keep only truly older cached emails not covered by the server page
@@ -1413,9 +1433,9 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
           // Update existing emails with fresh server data (e.g. seen-status from other device)
           const updated = freshResult.emails.map(e => {
             const local = prevByUid.get(e.uid);
-            // Keep local seen-status only if it's MORE read than server
-            // (local mark-as-read should not be overwritten by stale server state)
-            return local ? { ...e, seen: local.seen || e.seen } : e;
+            // v8.3.1: Server massgebend (auch «ungelesen» von anderen Geräten),
+            // nur frische lokale Änderungen gewinnen kurz (siehe mergeSeen)
+            return local ? { ...e, seen: mergeSeen(`${activeAccountId}|${currentFolder}|${e.uid}`, e.seen) } : e;
           });
 
           // Prepend truly new emails, keep older ones not in server page
@@ -1598,9 +1618,10 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       const prevByUid = new Map(prev.map(m => [m.uid, m]));
 
       const trulyNew = serverEmails.filter(m => !prevByUid.has(m.uid));
+      const seenKey = (uid) => `${activeAccountId}|${currentFolder}|${uid}`;
       const seenChanged = serverEmails.some(m => {
         const local = prevByUid.get(m.uid);
-        return local && !local.seen && m.seen;
+        return local && !!local.seen !== mergeSeen(seenKey(m.uid), m.seen);
       });
       if (trulyNew.length === 0 && !seenChanged) return; // nichts Neues
 
@@ -1614,7 +1635,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
 
       const merged = serverEmails.map(m => {
         const local = prevByUid.get(m.uid);
-        return local ? { ...m, seen: local.seen || m.seen } : m;
+        return local ? { ...m, seen: mergeSeen(seenKey(m.uid), m.seen) } : m;
       });
       const olderOnes = prev.filter(m => !serverUids.has(m.uid));
       const result = [...merged, ...olderOnes];
@@ -1658,7 +1679,9 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       // LRU-Auffrischung: ans Ende der Map verschieben
       previewCache.delete(cacheKey);
       previewCache.set(cacheKey, cached);
-      setSelectedEmail(cached);
+      // v8.3.1: Gelesen-Status kommt aus der Liste — der Cache-Eintrag kann
+      // seit dem letzten Öffnen umgeschaltet worden sein.
+      setSelectedEmail(mailObj && typeof mailObj.seen === 'boolean' ? { ...cached, seen: mailObj.seen } : cached);
       setLoadingPreview(false);
       setPreviewError(null);
       return;
@@ -1672,9 +1695,13 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       if (previewRequestIdRef.current === requestId) {
         if (result?.success) {
           // Listen-Identität (zusammengesetzte uid, Konto-Infos) beibehalten
-          const enriched = mailObj?.__accId
+          const base = mailObj?.__accId
             ? { ...result.email, uid, origUid: fetchUid, __accId: mailObj.__accId, __accName: mailObj.__accName, __folder: mailObj.__folder }
             : result.email;
+          // v8.3.1: Vorschau trägt den Gelesen-Status der Liste. Fehlte er,
+          // zeigte die Befehlsleiste «Als ungelesen» und ein Klick darauf
+          // markierte die Mail als GELESEN (!undefined === true).
+          const enriched = mailObj && typeof mailObj.seen === 'boolean' ? { ...base, seen: mailObj.seen } : base;
           previewCache.set(cacheKey, enriched);
           while (previewCache.size > PREVIEW_CACHE_MAX) {
             previewCache.delete(previewCache.keys().next().value);
@@ -1712,6 +1739,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
         !currentSeen,
         mailObj?.__accId ? (mailObj.__folder || 'INBOX') : currentFolder
       );
+      if (result.success) rememberLocalSeen(`${activeAccountId}|${currentFolder}|${uid}`, !currentSeen);
       if (result.success && viewKeyRef.current !== viewKey) {
         emailCache.delete(getCacheKey(activeAccountId, currentFolder));
       } else if (result.success) {
@@ -2254,6 +2282,7 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       const successUids = new Set(uids.filter((_, i) =>
         results[i].status === 'fulfilled' && results[i].value?.success
       ));
+      successUids.forEach(u => rememberLocalSeen(`${activeAccountId}|${currentFolder}|${u}`, true));
       if (successUids.size > 0 && viewKeyRef.current !== viewKey) {
         emailCache.delete(getCacheKey(activeAccountId, currentFolder));
       } else if (successUids.size > 0) {

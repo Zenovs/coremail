@@ -2630,11 +2630,15 @@ ipcMain.handle('imap:fetchEmailForAccount', async (event, accountId, uid, folder
     }
     await connection.openBox(folder);
 
-    const messages = await connection.search([['UID', uid]], { bodies: [''], markSeen: true, struct: true });
+    // v8.3.1: markSeen:false (BODY.PEEK) — das Laden der Vorschau darf die
+    // Mail NICHT als gelesen markieren; das entscheidet allein die
+    // Einstellung «Als gelesen markieren» im Renderer.
+    const messages = await connection.search([['UID', uid]], { bodies: [''], markSeen: false, struct: true });
     if (messages.length === 0) return { success: false, error: 'E-Mail nicht gefunden' };
 
     const all = messages[0].parts.find(p => p.which === '');
     const parsed = await simpleParser(all.body);
+    const seenFlag = (messages[0].attributes?.flags || []).includes('\\Seen');
 
     // v7.2.0: Kalenderteile haben oft keinen Dateinamen — normalizeAttachments
     // vergibt einen und markiert sie, damit der Renderer sie als Einladung zeigt.
@@ -2658,6 +2662,7 @@ ipcMain.handle('imap:fetchEmailForAccount', async (event, accountId, uid, folder
         date: parsed.date || new Date(),
         html: parsed.html || null,
         text: parsed.text || '',
+        seen: seenFlag,
         listUnsubscribe: extractListUnsubscribe(parsed),
         attachments,
         // v7.2.0: Meeting-Einladung (text/calendar) ausgewertet mitliefern
@@ -2769,11 +2774,15 @@ ipcMain.handle('imap:fetchEmail', async (event, uid) => {
     connection = await imapSimple.connect(config);
     await connection.openBox('INBOX');
 
-    const messages = await connection.search([['UID', uid]], { bodies: [''], markSeen: true, struct: true });
+    // v8.3.1: markSeen:false (BODY.PEEK) — das Laden der Vorschau darf die
+    // Mail NICHT als gelesen markieren; das entscheidet allein die
+    // Einstellung «Als gelesen markieren» im Renderer.
+    const messages = await connection.search([['UID', uid]], { bodies: [''], markSeen: false, struct: true });
     if (messages.length === 0) return { success: false, error: 'E-Mail nicht gefunden' };
 
     const all = messages[0].parts.find(p => p.which === '');
     const parsed = await simpleParser(all.body);
+    const seenFlag = (messages[0].attributes?.flags || []).includes('\\Seen');
 
     // v7.2.0: Kalenderteile haben oft keinen Dateinamen — normalizeAttachments
     // vergibt einen und markiert sie, damit der Renderer sie als Einladung zeigt.
@@ -2797,6 +2806,7 @@ ipcMain.handle('imap:fetchEmail', async (event, uid) => {
         date: parsed.date || new Date(),
         html: parsed.html || null,
         text: parsed.text || '',
+        seen: seenFlag,
         listUnsubscribe: extractListUnsubscribe(parsed),
         attachments,
         // v7.2.0: Meeting-Einladung (text/calendar) ausgewertet mitliefern

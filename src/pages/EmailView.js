@@ -157,7 +157,7 @@ const EmailView = ({ email, onBack, onReply, onReplyAll, onForward, currentFolde
               body: result.email.text || '',
               html: result.email.html || null,
               hasAttachments: (result.email.attachments || []).length > 0,
-              seen: true
+              seen: !!email.seen
             }).catch(() => {});
           }
 

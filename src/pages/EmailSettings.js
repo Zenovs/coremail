@@ -3,10 +3,9 @@ import { Email, Cursor_1, Renew, Time, DataBase, View, TrashCan, Information, Li
 import { useTheme } from '../context/ThemeContext';
 
 const MARK_AS_READ_OPTIONS = [
-  { id: 'onClick', name: 'Beim Klick', desc: 'E-Mail wird beim Auswählen als gelesen markiert', Icon: Cursor_1 },
-  { id: 'onOpen', name: 'Beim Öffnen', desc: 'E-Mail wird beim Öffnen in Vollansicht als gelesen markiert', Icon: Email },
-  { id: 'iconOnly', name: 'Nur durch Icon', desc: 'E-Mail wird nur durch Klick auf das Gelesen-Icon markiert', Icon: Email },
-  { id: 'never', name: 'Nie automatisch', desc: 'E-Mails bleiben ungelesen, bis du sie manuell markierst', Icon: View },
+  { id: 'onClick', name: 'Beim Anklicken', desc: 'Eine Mail wird als gelesen markiert, sobald du sie in der Liste auswählst', Icon: Cursor_1 },
+  { id: 'onOpen', name: 'Beim Öffnen in der Vollansicht', desc: 'Nur das Öffnen in der Vollansicht (Enter oder Vollansicht-Symbol) markiert als gelesen — die Vorschau nicht', Icon: Email },
+  { id: 'never', name: 'Nie automatisch', desc: 'Mails bleiben ungelesen, bis du sie selbst markierst (Briefumschlag-Icon oder Taste U)', Icon: View },
 ];
 
 // v1.8.2: Refresh interval options
@@ -58,7 +57,8 @@ function EmailSettings() {
   useEffect(() => {
     // Load settings from localStorage
     const savedReadMode = localStorage.getItem('emailSettings.markAsReadMode');
-    if (savedReadMode) setMarkAsReadMode(savedReadMode);
+    // v8.3.1: 'iconOnly' verhielt sich exakt wie 'never' und ist darin aufgegangen
+    if (savedReadMode) setMarkAsReadMode(savedReadMode === 'iconOnly' ? 'never' : savedReadMode);
 
     const savedInterval = localStorage.getItem('emailSettings.refreshInterval');
     if (savedInterval) setRefreshInterval(savedInterval);
