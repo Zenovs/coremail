@@ -59,14 +59,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   importProfile: (opts) => ipcRenderer.invoke('profile:import', opts),
   cancelProfileImport: () => ipcRenderer.invoke('profile:cancelImport'),
   
-  // Legacy Settings (v1.0 compatibility)
-  saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
-  loadSettings: () => ipcRenderer.invoke('settings:load'),
-  
   // IMAP
   testImap: (settings) => ipcRenderer.invoke('imap:test', settings),
-  fetchEmails: (options) => ipcRenderer.invoke('imap:fetchEmails', options),
-  fetchEmail: (uid) => ipcRenderer.invoke('imap:fetchEmail', uid),
   
   // IMAP for specific account (v1.1)
   fetchEmailsForAccount: (accountId, options) => ipcRenderer.invoke('imap:fetchEmailsForAccount', accountId, options),

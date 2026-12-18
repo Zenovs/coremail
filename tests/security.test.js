@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const {
   isPrivateAddress, sanitizeAttachmentFilename, uniqueFilename, isDangerousFile,
   sanitizeOutgoingMail, parseUnsubscribeMailto,
-  redactAccount, mergeAccountSecrets, resolveTestPassword, redactKeys, mergeKeys
+  redactAccount, mergeAccountSecrets, resolveTestPassword, redactKeys, mergeKeys,
+  isLoopbackHost, smtpTransportSecurity, imapTransportSecurity, describeTransportError
 } = require('../lib/security');
 
 test('isPrivateAddress: interne IPv4-Bereiche', () => {
@@ -109,4 +110,41 @@ test('redactKeys / mergeKeys: API-Keys', () => {
   assert.equal(mergeKeys(shown, stored, ['anthropicApiKey']).anthropicApiKey, 'sk-1');
   assert.equal(mergeKeys({ anthropicApiKey: 'sk-2' }, stored, ['anthropicApiKey']).anthropicApiKey, 'sk-2');
   assert.equal(mergeKeys({ anthropicApiKey: null }, stored, ['anthropicApiKey']).anthropicApiKey, '');
+});
+
+test('isLoopbackHost: nur localhost/127.x/::1', () => {
+  for (const h of ['localhost', 'LOCALHOST', 'mail.localhost', '127.0.0.1', '127.1.2.3', '::1', '[::1]']) assert.equal(isLoopbackHost(h), true, h);
+  for (const h of ['192.168.1.10', '10.0.0.1', 'mail.example.com', 'localhost.evil.com', '127.0.0.1.nip.io', '', null]) assert.equal(isLoopbackHost(h), false, String(h));
+});
+
+test('smtpTransportSecurity: STARTTLS ist Pflicht, Standard-Ports legen die Art fest', () => {
+  assert.deepEqual(smtpTransportSecurity({ host: 'smtp.example.com', port: '465', secure: false }),
+    { port: 465, secure: true, requireTLS: false, ignoreTLS: false, tls: { rejectUnauthorized: true } });
+  // 587 mit falsch gesetzter SSL-Checkbox → trotzdem STARTTLS (vorher: TLS-Handshake auf 587 scheiterte)
+  const s587 = smtpTransportSecurity({ host: 'smtp.example.com', port: '587', secure: true });
+  assert.equal(s587.secure, false);
+  assert.equal(s587.requireTLS, true);
+  assert.equal(smtpTransportSecurity({ host: 'smtp.example.com', port: 25 }).requireTLS, true);
+  // Eigener Port: Checkbox zählt; ohne TLS → STARTTLS Pflicht
+  assert.equal(smtpTransportSecurity({ host: 'smtp.example.com', port: '2525', secure: true }).secure, true);
+  assert.equal(smtpTransportSecurity({ host: 'smtp.example.com', port: '2525', secure: false }).requireTLS, true);
+  // localhost (z.B. Proton Bridge) darf unverschlüsselt bleiben
+  assert.equal(smtpTransportSecurity({ host: '127.0.0.1', port: '1025', secure: false }).requireTLS, false);
+  assert.equal(smtpTransportSecurity({ host: 'smtp.example.com', port: '465', allowInsecureTLS: true }).tls.rejectUnauthorized, false);
+});
+
+test('imapTransportSecurity: ohne TLS → STARTTLS Pflicht ausser localhost', () => {
+  assert.deepEqual(imapTransportSecurity({ host: 'imap.example.com', port: '993', tls: false }),
+    { port: 993, implicitTls: true, requireStartTls: false, rejectUnauthorized: true });
+  assert.equal(imapTransportSecurity({ host: 'imap.example.com', port: '143', tls: true }).implicitTls, false);
+  assert.equal(imapTransportSecurity({ host: 'imap.example.com', port: '143' }).requireStartTls, true);
+  assert.equal(imapTransportSecurity({ host: 'imap.example.com', port: '1143', tls: false }).requireStartTls, true);
+  assert.equal(imapTransportSecurity({ host: 'localhost', port: '1143', tls: false }).requireStartTls, false);
+  assert.equal(imapTransportSecurity({ host: 'imap.example.com' }).port, 993);
+});
+
+test('describeTransportError: verständliche Meldung bei fehlendem STARTTLS', () => {
+  assert.match(describeTransportError({ code: 'ETLS', message: 'Error initiating TLS' }), /keine verschlüsselte Verbindung/);
+  assert.match(describeTransportError(new Error('Logging in is disabled on this server')), /STARTTLS/);
+  assert.equal(describeTransportError(new Error('Invalid login')), 'Invalid login');
 });

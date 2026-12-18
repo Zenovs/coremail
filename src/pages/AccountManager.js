@@ -6,7 +6,24 @@ import {
 import { useTheme } from '../context/ThemeContext';
 import { useAccounts } from '../context/AccountContext';
 
+// v9.0: zeigt die tatsächlich verwendete Verschlüsselung (gleiche Regel wie
+// security.imapTransportSecurity/smtpTransportSecurity im Main-Prozess)
+const isLocalHost = (host) => /^(localhost|127\.\d+\.\d+\.\d+|::1|\[::1\])$/i.test(String(host || '').trim());
+function imapEncryptionLabel({ host, port, tls }) {
+  const p = parseInt(port, 10) || 993;
+  const implicit = p === 993 ? true : p === 143 ? false : tls !== false;
+  if (implicit) return 'verschlüsselt ab Verbindungsbeginn';
+  return isLocalHost(host) ? 'STARTTLS, lokal auch unverschlüsselt' : 'STARTTLS Pflicht';
+}
+function smtpEncryptionLabel({ host, port, secure }) {
+  const p = parseInt(port, 10) || 587;
+  const implicit = p === 465 ? true : (p === 587 || p === 25) ? false : secure === true;
+  if (implicit) return 'verschlüsselt ab Verbindungsbeginn';
+  return isLocalHost(host) ? 'STARTTLS, lokal auch unverschlüsselt' : 'STARTTLS Pflicht';
+}
+
 // v2.0.0: Server Presets - Nur IMAP/SMTP (OAuth2 entfernt)
+
 const SERVER_PRESETS = [
   {
     id: 'custom',
@@ -668,7 +685,7 @@ function AccountManager() {
                       <label className={`flex items-center gap-2 ${c.textSecondary} text-sm`}>
                         <input type="checkbox" checked={accountForm.imap.tls}
                           onChange={e => setAccountForm(f => ({ ...f, imap: { ...f.imap, tls: e.target.checked }}))} />
-                        TLS/SSL
+                        TLS/SSL <span className="text-xs opacity-70">({imapEncryptionLabel(accountForm.imap)})</span>
                       </label>
                       <button onClick={handleTestImap} disabled={testing.imap}
                         className={`px-3 py-1 text-sm ${c.accentBg} text-white rounded flex items-center gap-1`}>
@@ -713,7 +730,7 @@ function AccountManager() {
                       <label className={`flex items-center gap-2 ${c.textSecondary} text-sm`}>
                         <input type="checkbox" checked={accountForm.smtp.secure}
                           onChange={e => setAccountForm(f => ({ ...f, smtp: { ...f.smtp, secure: e.target.checked }}))} />
-                        SSL/TLS {accountForm.smtp.port === '587' && <span className="text-xs text-yellow-400">(STARTTLS)</span>}
+                        SSL/TLS <span className="text-xs opacity-70">({smtpEncryptionLabel(accountForm.smtp)})</span>
                       </label>
                       <button onClick={handleTestSmtp} disabled={testing.smtp}
                         className={`px-3 py-1 text-sm ${c.accentBg} text-white rounded flex items-center gap-1`}>

@@ -101,6 +101,12 @@ const profileTransfer = require('./lib/profileTransfer');
 const security = require('./lib/security');
 // v9.0: signierte Updates (tests/updateVerify.test.js)
 const updateVerify = require('./lib/updateVerify');
+// v9.0: Geheimnisse unter Linux einzeln mit dem Schlüsselbund versiegeln (tests/secretBox.test.js)
+const { createSecretBox } = require('./lib/secretBox');
+const secretBox = createSecretBox({ safeStorage });
+const AI_SECRET_KEYS = ['anthropicApiKey'];
+const TRANSLATION_SECRET_KEYS = ['apiKey'];
+const SECRETS_LOCKED_MESSAGE = 'Das Passwort kann gerade nicht aus dem Schlüsselbund gelesen werden. Schlüsselbund entsperren und CoreMail neu starten — oder das Passwort im Konto neu eingeben.';
 
 // Eingebautes fetch meldet Netzwerkfehler nur als «fetch failed»; der
 // eigentliche Grund (ECONNREFUSED, ENOTFOUND, …) steckt in e.cause.
@@ -875,9 +881,59 @@ app.on('second-instance', (event, argv) => {
   }
 });
 
+// v9.0 (Linux): bestehende Klartext-Geheimnisse einmalig versiegeln — nur
+// mit echtem Schlüsselbund und nur, was sich nachweislich wieder öffnen lässt
+// (lib/secretBox.js). Danach prüfen, ob der Schlüsselbund gesperrt ist.
+function sealStoredSecretsOnLinux() {
+  if (process.platform !== 'linux' || (store.path || '').includes('pending')) return;
+  try {
+    if (secretBox.canSeal()) {
+      let sealedCount = 0;
+      const accounts = store.get('accounts', []);
+      const sealedAccounts = accounts.map(secretBox.sealAccount);
+      if (JSON.stringify(sealedAccounts) !== JSON.stringify(accounts)) {
+        store.set('accounts', sealedAccounts);
+        sealedCount++;
+      }
+      for (const key of Object.keys(store.store).filter(k => k.startsWith('msalCache_'))) {
+        const value = store.get(key);
+        const sealed = secretBox.seal(value);
+        if (sealed !== value) { store.set(key, sealed); sealedCount++; }
+      }
+      for (const [storeKey, keys] of [[AI_SETTINGS_KEY, AI_SECRET_KEYS], [TRANSLATION_KEY, TRANSLATION_SECRET_KEYS]]) {
+        const value = store.get(storeKey);
+        if (!value || typeof value !== 'object') continue;
+        const sealed = secretBox.sealFields(value, keys);
+        if (JSON.stringify(sealed) !== JSON.stringify(value)) { store.set(storeKey, sealed); sealedCount++; }
+      }
+      if (sealedCount > 0) {
+        invalidateAccountsCache();
+        console.log('[Store] Zugangsdaten im Linux-Schlüsselbund versiegelt.');
+        addLogEntry('settings', 'Zugangsdaten mit dem Schlüsselbund versiegelt', `Backend: ${safeStorage.getSelectedStorageBackend?.() || '?'}`);
+      }
+    }
+  } catch (e) {
+    console.error('[Store] Versiegeln der Zugangsdaten fehlgeschlagen — bisheriger Zustand bleibt:', e.message);
+  }
+
+  const locked = getCachedAccounts().filter(a => a && a._secretsLocked);
+  if (locked.length > 0) {
+    console.warn('[Store] Schlüsselbund gibt Passwörter nicht frei für:', locked.map(a => a.name || a.id).join(', '));
+    addLogEntry('settings', 'Schlüsselbund gesperrt — Passwörter nicht lesbar', locked.map(a => a.name || a.id).join(', '));
+    dialog.showMessageBox({
+      type: 'warning',
+      title: 'CoreMail — Schlüsselbund gesperrt',
+      message: 'Gespeicherte Passwörter können gerade nicht gelesen werden.',
+      detail: `Betroffen: ${locked.map(a => a.name || a.email || a.id).join(', ')}\n\nDie Passwörter sind weiterhin gespeichert, aber der Schlüsselbund (GNOME Keyring/KWallet) gibt sie nicht frei. Entsperre den Schlüsselbund und starte CoreMail neu — oder gib das Passwort in den Kontoeinstellungen neu ein. Konten und Einstellungen sind nicht betroffen.`,
+      buttons: ['OK']
+    }).catch(() => {});
+  }
+}
+
 app.whenReady().then(async () => {
   await recoverFromSafeStorageStore();
   await migrateToSafeStorageV2();
+  sealStoredSecretsOnLinux();
   // Aufräumen: leerer Fallback-Store aus Modul-Load (falls vorhanden)
   try {
     const pendingPath = path.join(app.getPath('userData'), 'coremail-config-pending.json');
@@ -998,20 +1054,12 @@ app.on('activate', () => {
 let accountsCache = null;
 function invalidateAccountsCache() { accountsCache = null; }
 function getCachedAccounts() {
-  if (!accountsCache) accountsCache = store.get('accounts', []);
+  if (!accountsCache) accountsCache = store.get('accounts', []).map(secretBox.openAccount);
   return accountsCache;
 }
 
 function getAccountById(accountId) {
   return getCachedAccounts().find(acc => acc.id === accountId);
-}
-
-// Security helper: returns rejectUnauthorized based on per-account flag.
-// Default (flag not set) → true (validates certs).
-// Bestehende Konten werden bei load_accounts auf allowInsecureTLS: true migriert,
-// damit sich an deren Verhalten nichts ändert.
-function shouldRejectUnauthorized(account) {
-  return !(account?.allowInsecureTLS === true);
 }
 
 // List-Unsubscribe (RFC 2369 + RFC 8058) aus Mail-Headern extrahieren.
@@ -1052,17 +1100,28 @@ function extractListUnsubscribe(parsedMail) {
 
 
 // v2.0.0: IMAP-Konfiguration für ein Konto erstellen
+// v9.0: Transportverschlüsselung nach security.imapTransportSecurity — ohne
+// TLS nur noch STARTTLS (Klartext nur zu localhost).
+function nodeImapTransport({ host, port, tls, allowInsecureTLS }) {
+  const sec = security.imapTransportSecurity({ host, port, tls, allowInsecureTLS });
+  return {
+    port: sec.port,
+    tls: sec.implicitTls,
+    autotls: sec.implicitTls ? 'never' : 'always',
+    tlsOptions: { rejectUnauthorized: sec.rejectUnauthorized }
+  };
+}
+
 function getImapConfigForAccount(account) {
+  if (account._secretsLocked && !account.imap.password) throw new Error(SECRETS_LOCKED_MESSAGE);
   return {
     imap: {
       user: account.imap.username,
       password: account.imap.password,
       host: account.imap.host,
-      port: parseInt(account.imap.port) || 993,
-      tls: account.imap.tls !== false,
+      ...nodeImapTransport({ ...account.imap, allowInsecureTLS: account.allowInsecureTLS }),
       authTimeout: 15000,
-      connTimeout: 30000,
-      tlsOptions: { rejectUnauthorized: shouldRejectUnauthorized(account) }
+      connTimeout: 30000
     }
   };
 }
@@ -1269,26 +1328,17 @@ async function saveToSentFolder(account, mailOptions, context = '', messageId = 
 // v2.1.0: SMTP-Transporter für ein Konto erstellen (mit Anzeigename-Unterstützung)
 function getSmtpTransporterForAccount(account) {
   const smtp = account.smtp;
-  const port = parseInt(smtp.port) || 587;
-
-  // Auto-detect secure mode: port 465 = implicit TLS, 587/25 = STARTTLS
-  // If smtp.secure is explicitly set, respect it; otherwise derive from port.
-  let secure;
-  if (smtp.secure !== undefined && smtp.secure !== null) {
-    secure = smtp.secure !== false;
-  } else {
-    secure = port === 465;
-  }
+  if (account._secretsLocked && !smtp.password) throw new Error(SECRETS_LOCKED_MESSAGE);
+  // v9.0: 465 = TLS, 587/25 = STARTTLS als Pflicht (requireTLS); Klartext nur zu localhost
+  const transport = security.smtpTransportSecurity({ ...smtp, allowInsecureTLS: account.allowInsecureTLS });
 
   const transporter = nodemailer.createTransport({
     host: smtp.host,
-    port,
-    secure,
+    ...transport,
     auth: {
       user: smtp.username,
       pass: smtp.password
     },
-    tls: { rejectUnauthorized: shouldRejectUnauthorized(account) },  // strict by default, opt-in für self-signed via account.allowInsecureTLS
     // v9.0: nodemailer darf keine lokalen Dateien (path) oder URLs (href) in
     // Anhänge/Bodies laden — zusätzlich zu security.sanitizeOutgoingMail
     disableFileAccess: true,
@@ -2300,7 +2350,7 @@ ipcMain.handle('accounts:save', async (event, data) => {
     // passwordSet). Leere Passwortfelder behalten den gespeicherten Wert.
     const storedById = new Map(prevAccounts.map(a => [a.id, a]));
     const accountsToStore = (Array.isArray(data.accounts) ? data.accounts : [])
-      .map(acc => security.mergeAccountSecrets(acc, storedById.get(acc?.id)));
+      .map(acc => secretBox.sealAccount(security.mergeAccountSecrets(acc, storedById.get(acc?.id))));
 
     store.set('accounts', accountsToStore);
     store.set('categories', data.categories);
@@ -2389,14 +2439,18 @@ ipcMain.handle('profile:export', async () => {
     });
     if (result.canceled || !result.filePath) return { success: false, canceled: true };
 
-    const accounts = store.get('accounts', []);
+    // v9.0: versiegelte Geheimnisse für die (eigens verschlüsselte) Profildatei öffnen
+    const accounts = store.get('accounts', []).map(acc => {
+      const { _secretsLocked, ...opened } = secretBox.openAccount(acc);
+      return opened;
+    });
     const allSignatures = store.get('signatures', {});
     const signatures = {};
     const msalCaches = {};
     for (const acc of accounts) {
       if (allSignatures[acc.id]) signatures[acc.id] = allSignatures[acc.id];
       if (acc.type === 'microsoft') {
-        const blob = store.get(`msalCache_${acc.id}`, '');
+        const blob = secretBox.open(store.get(`msalCache_${acc.id}`, '')).value;
         if (blob) msalCaches[acc.id] = blob;
       }
     }
@@ -2470,9 +2524,9 @@ ipcMain.handle('profile:import', async (event, { password, deleteFile = true } =
       invalidateGraphTokenCache(id);
     }
     for (const [id, blob] of Object.entries(merged.msalCaches)) {
-      store.set(`msalCache_${id}`, blob);
+      store.set(`msalCache_${id}`, secretBox.seal(blob));
     }
-    store.set('accounts', merged.accounts);
+    store.set('accounts', merged.accounts.map(secretBox.sealAccount));
     store.set('categories', merged.categories);
     store.set('signatures', merged.signatures);
     invalidateAccountsCache();
@@ -2496,29 +2550,8 @@ ipcMain.handle('profile:cancelImport', async () => {
 
 // === LEGACY SETTINGS (for backward compatibility) ===
 
-ipcMain.handle('settings:save', async (event, settings) => {
-  try {
-    store.set('imapSettings', settings.imap);
-    store.set('smtpSettings', settings.smtp);
-    return { success: true };
-  } catch (error) {
-    return { success: false, error: error.message };
-  }
-});
-
-ipcMain.handle('settings:load', async () => {
-  try {
-    return {
-      success: true,
-      data: {
-        imap: store.get('imapSettings', {}),
-        smtp: store.get('smtpSettings', {})
-      }
-    };
-  } catch (error) {
-    return { success: false, error: error.message };
-  }
-});
+// v9.0: settings:save/settings:load entfernt — ungenutzt, und settings:load gab
+// die Passwörter der Alt-Einstellungen unredigiert an den Renderer.
 
 // === IMAP OPERATIONS ===
 
@@ -2533,10 +2566,8 @@ ipcMain.handle('imap:test', async (event, settings) => {
         user: settings.username,
         password: security.resolveTestPassword(settings, storedAccountPart(settings.accountId, 'imap')),
         host: settings.host,
-        port: parseInt(settings.port),
-        tls: settings.tls !== false,
-        authTimeout: 10000,
-        tlsOptions: { rejectUnauthorized: !(settings.allowInsecureTLS === true) }
+        ...nodeImapTransport(settings),
+        authTimeout: 10000
       }
     };
 
@@ -2544,7 +2575,7 @@ ipcMain.handle('imap:test', async (event, settings) => {
     await connection.end();
     return { success: true, message: 'Verbindung erfolgreich!' };
   } catch (error) {
-    return { success: false, error: error.message };
+    return { success: false, error: security.describeTransportError(error) };
   }
 });
 
@@ -2768,145 +2799,7 @@ ipcMain.handle('imap:fetchEmailForAccount', async (event, accountId, uid, folder
   }
 });
 
-// Legacy fetch emails (for backward compatibility)
-// Perf: header-only fetch, limit defaults to 100 most recent
-ipcMain.handle('imap:fetchEmails', async (event, { folder = 'INBOX', limit = 100 }) => {
-  const imapSettings = store.get('imapSettings');
-  if (!imapSettings) return { success: false, error: 'Keine IMAP-Einstellungen konfiguriert' };
-
-  let connection;
-  try {
-    const config = {
-      imap: {
-        user: imapSettings.username,
-        password: imapSettings.password,
-        host: imapSettings.host,
-        port: parseInt(imapSettings.port),
-        tls: imapSettings.tls !== false,
-        authTimeout: 15000
-      }
-    };
-    connection = await imapSimple.connect(config);
-    await connection.openBox(folder);
-
-    const searchCriteria = ['ALL'];
-    // Perf: header-only — no body/text loaded during listing
-    const fetchOptions = {
-      bodies: ['HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)'],
-      markSeen: false,
-      struct: true
-    };
-
-    const messages = await connection.search(searchCriteria, fetchOptions);
-    messages.sort((a, b) => b.attributes.uid - a.attributes.uid);
-
-    const messagesToProcess = limit > 0 ? messages.slice(0, limit) : messages;
-
-    const emails = messagesToProcess.map(message => {
-      try {
-        const header = message.parts.find(p => p.which.includes('HEADER'));
-        const h = header?.body || {};
-        const fromRaw = (h.from || ['Unbekannt'])[0];
-        const fromMatch = fromRaw.match(/^(.*?)\s*<(.+?)>$/);
-        const fromName = fromMatch
-          ? fromMatch[1].replace(/^["']+|["']+$/g, '').trim() || fromMatch[2]
-          : fromRaw.split('@')[0].trim();
-        return {
-          uid: message.attributes.uid,
-          subject: (h.subject || ['(Kein Betreff)'])[0],
-          from: fromName,
-          fromEmail: fromMatch ? fromMatch[2] : fromRaw,
-          to: (h.to || [''])[0],
-          // v6.11.0: für Undo (imap:findAndMove sucht per Message-ID)
-          messageId: (h['message-id'] || [null])[0],
-          date: h.date ? new Date(h.date[0]) : new Date(),
-          seen: message.attributes.flags.includes('\\Seen'),
-          hasAttachments: (message.attributes.struct || []).some(
-            p => p.disposition?.type?.toLowerCase() === 'attachment'
-          ),
-          preview: ''
-        };
-      } catch (e) {
-        console.error('Fehler beim Parsen einer E-Mail:', e);
-        return null;
-      }
-    }).filter(Boolean);
-
-    return { success: true, emails, hasMore: messages.length > limit };
-  } catch (error) {
-    console.error('IMAP Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
-  }
-});
-
-ipcMain.handle('imap:fetchEmail', async (event, uid) => {
-  const imapSettings = store.get('imapSettings');
-  if (!imapSettings) return { success: false, error: 'Keine IMAP-Einstellungen konfiguriert' };
-
-  let connection;
-  try {
-    const config = {
-      imap: {
-        user: imapSettings.username,
-        password: imapSettings.password,
-        host: imapSettings.host,
-        port: parseInt(imapSettings.port),
-        tls: imapSettings.tls !== false,
-        authTimeout: 15000
-      }
-    };
-    connection = await imapSimple.connect(config);
-    await connection.openBox('INBOX');
-
-    // v8.3.1: markSeen:false (BODY.PEEK) — das Laden der Vorschau darf die
-    // Mail NICHT als gelesen markieren; das entscheidet allein die
-    // Einstellung «Als gelesen markieren» im Renderer.
-    const messages = await connection.search([['UID', uid]], { bodies: [''], markSeen: false, struct: true });
-    if (messages.length === 0) return { success: false, error: 'E-Mail nicht gefunden' };
-
-    const all = messages[0].parts.find(p => p.which === '');
-    const parsed = await simpleParser(all.body);
-    const seenFlag = (messages[0].attributes?.flags || []).includes('\\Seen');
-
-    // v7.2.0: Kalenderteile haben oft keinen Dateinamen — normalizeAttachments
-    // vergibt einen und markiert sie, damit der Renderer sie als Einladung zeigt.
-    const attachments = normalizeAttachments(parsed.attachments.map(att => ({
-      filename: att.filename,
-      contentType: att.contentType,
-      size: att.size,
-      content: att.content.toString('base64')
-    })));
-
-    return {
-      success: true,
-      email: {
-        uid,
-        subject: parsed.subject || '(Kein Betreff)',
-        from: parsed.from?.text || 'Unbekannt',
-        to: parsed.to?.text || '',
-        cc: parsed.cc?.text || '',
-        // v6.11.0: für Undo/Snooze (Suche per Message-ID)
-        messageId: parsed.messageId || null,
-        date: parsed.date || new Date(),
-        html: parsed.html || null,
-        text: parsed.text || '',
-        seen: seenFlag,
-        listUnsubscribe: extractListUnsubscribe(parsed),
-        attachments,
-        // v7.2.0: Meeting-Einladung (text/calendar) ausgewertet mitliefern
-        // v8.1: inkl. eigener, bereits gesendeter Antwort (myResponse)
-        invitation: withOwnInvitationReply(accountId, extractInvitation(attachments, parsed))
-      }
-    };
-  } catch (error) {
-    console.error('IMAP Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
-  }
-});
+// v9.0: Legacy-Kanäle imap:fetchEmails/imap:fetchEmail entfernt (ungenutzt).
 
 // === SMTP OPERATIONS ===
 
@@ -2921,8 +2814,7 @@ ipcMain.handle('smtp:send', async (event, rawEmailData) => {
   try {
     const transporter = nodemailer.createTransport({
       host: smtpSettings.host,
-      port: parseInt(smtpSettings.port),
-      secure: smtpSettings.secure !== false,
+      ...security.smtpTransportSecurity(smtpSettings),
       auth: {
         user: smtpSettings.username,
         pass: smtpSettings.password
@@ -2950,7 +2842,7 @@ ipcMain.handle('smtp:send', async (event, rawEmailData) => {
     return { success: true, message: 'E-Mail erfolgreich gesendet!' };
   } catch (error) {
     console.error('SMTP Fehler:', error);
-    return { success: false, error: error.message };
+    return { success: false, error: security.describeTransportError(error) };
   }
 });
 
@@ -3005,7 +2897,7 @@ ipcMain.handle('smtp:sendForAccount', async (event, accountId, emailData) => {
     return { success: true, message: 'E-Mail erfolgreich gesendet!' };
   } catch (error) {
     console.error('SMTP Fehler:', error);
-    return { success: false, error: error.message };
+    return { success: false, error: security.describeTransportError(error) };
   }
 });
 
@@ -3013,21 +2905,22 @@ ipcMain.handle('smtp:test', async (event, settings) => {
   try {
     const transporter = nodemailer.createTransport({
       host: settings.host,
-      port: parseInt(settings.port),
-      secure: settings.secure !== false,
+      ...security.smtpTransportSecurity(settings),
       auth: {
         user: settings.username,
         pass: settings.passwordFromImap && !settings.password
           ? security.resolveTestPassword({}, storedAccountPart(settings.accountId, 'imap'))
           : security.resolveTestPassword(settings, storedAccountPart(settings.accountId, 'smtp'))
       },
-      tls: { rejectUnauthorized: !(settings.allowInsecureTLS === true) }
+      connectionTimeout: 15000,
+      greetingTimeout: 10000,
+      socketTimeout: 30000
     });
 
     await transporter.verify();
     return { success: true, message: 'SMTP-Verbindung erfolgreich!' };
   } catch (error) {
-    return { success: false, error: error.message };
+    return { success: false, error: security.describeTransportError(error) };
   }
 });
 
@@ -3567,7 +3460,7 @@ ipcMain.handle('search:globalSearch', async (event, searchParams) => {
     return { success: false, error: 'Suchbegriff muss mindestens 2 Zeichen haben' };
   }
 
-  const accounts = store.get('accounts', []);
+  const accounts = getCachedAccounts();
   const searchableAccounts = accountIds.length > 0 
     ? accounts.filter(a => accountIds.includes(a.id))
     : accounts;
@@ -3918,7 +3811,7 @@ async function getGraphAccessToken(accountId) {
   // Restore token cache from store (einmal pro Session/Invalidierung)
   const cacheKey = `msalCache_${accountId}`;
   if (!msalCacheLoaded.has(accountId)) {
-    const cachedData = store.get(cacheKey, '');
+    const cachedData = secretBox.open(store.get(cacheKey, '')).value;
     if (cachedData) {
       pca.getTokenCache().deserialize(cachedData);
       msalCacheLastWritten.set(accountId, cachedData);
@@ -3953,7 +3846,7 @@ async function getGraphAccessToken(accountId) {
     // hat (z.B. Refresh-Token rotiert) — sonst wäre es derselbe Blob.
     const serialized = pca.getTokenCache().serialize();
     if (serialized !== msalCacheLastWritten.get(accountId)) {
-      store.set(cacheKey, serialized);
+      store.set(cacheKey, secretBox.seal(serialized));
       msalCacheLastWritten.set(accountId, serialized);
     }
     return result.accessToken;
@@ -4055,7 +3948,7 @@ ipcMain.handle('msauth:startLogin', async (event, { clientId }) => {
 
     // Temporary ID used until account is saved; caller replaces with final ID
     const tempId = `ms_${Date.now()}`;
-    store.set(`msalCache_${tempId}`, pca.getTokenCache().serialize());
+    store.set(`msalCache_${tempId}`, secretBox.seal(pca.getTokenCache().serialize()));
 
     const tenantId = result.account?.tenantId || result.idTokenClaims?.tid || null;
     return { success: true, email, displayName, tempId, clientId, tenantId };
@@ -4087,7 +3980,7 @@ ipcMain.handle('msauth:relogin', async (event, accountId) => {
       errorTemplate: '<html><head><meta charset="utf-8"></head><body style="font-family:sans-serif;text-align:center;padding:40px;background:#0d1117;color:#e6edf3"><h2 style="color:#f85149">❌ Fehler</h2><p>{error}</p></body></html>'
     });
 
-    store.set(`msalCache_${accountId}`, pca.getTokenCache().serialize());
+    store.set(`msalCache_${accountId}`, secretBox.seal(pca.getTokenCache().serialize()));
     const reloginInstanceKey = reloginTenantId ? `${account.microsoft.clientId}_${reloginTenantId}` : account.microsoft.clientId;
     msalInstances[reloginInstanceKey] = pca; // update cached instance
     invalidateGraphTokenCache(accountId); // frischen Cache beim nächsten Request laden
@@ -4665,12 +4558,14 @@ ipcMain.handle('translation:getSettings', async () => {
 
 ipcMain.handle('translation:saveSettings', async (event, settings) => {
   if (!settings || typeof settings !== 'object') return { success: false, error: 'Ungültige Einstellungen' };
-  store.set(TRANSLATION_KEY, security.mergeKeys(settings, store.get(TRANSLATION_KEY, {}), ['apiKey']));
+  const stored = store.get(TRANSLATION_KEY, {});
+  store.set(TRANSLATION_KEY, secretBox.sealFields(security.mergeKeys(settings, stored, TRANSLATION_SECRET_KEYS), TRANSLATION_SECRET_KEYS));
   return { success: true };
 });
 
 ipcMain.handle('translation:translate', async (event, { text, targetLang }) => {
-  const s = { ...TRANSLATION_DEFAULTS, ...store.get(TRANSLATION_KEY, {}) };
+  const s = secretBox.openFields({ ...TRANSLATION_DEFAULTS, ...store.get(TRANSLATION_KEY, {}) }, TRANSLATION_SECRET_KEYS);
+  if (s.apiKeyLocked) return { success: false, error: 'Der API-Key kann gerade nicht aus dem Schlüsselbund gelesen werden.' };
 
   if (!text || !targetLang) return { success: false, error: 'Kein Text oder Zielsprache angegeben' };
 
@@ -5495,8 +5390,13 @@ const AI_DEFAULT_SETTINGS = {
   enabled: false                           // erst aktivieren wenn konfiguriert
 };
 
-function getAiSettings() {
+function getAiSettingsRaw() {
   return { ...AI_DEFAULT_SETTINGS, ...(store.get(AI_SETTINGS_KEY, {})) };
+}
+
+function getAiSettings() {
+  const { anthropicApiKeyLocked, ...settings } = secretBox.openFields(getAiSettingsRaw(), AI_SECRET_KEYS);
+  return settings;
 }
 
 const AI_SYSTEM_PROMPT = `Du bist der AI-Layer eines Mail-Clients. Du analysierst E-Mails und generierst Antworten.
@@ -5633,15 +5533,17 @@ function parseAiJson(text) {
 }
 
 // v9.0: API-Key bleibt im Main — der Renderer sieht nur anthropicApiKeySet
-ipcMain.handle('ai:getSettings', async () => ({ success: true, settings: security.redactKeys(getAiSettings(), ['anthropicApiKey']) }));
+ipcMain.handle('ai:getSettings', async () => ({ success: true, settings: security.redactKeys(getAiSettingsRaw(), AI_SECRET_KEYS) }));
 
 ipcMain.handle('ai:saveSettings', async (event, partial) => {
-  const current = getAiSettings();
-  const next = security.mergeKeys({ ...current, ...(partial && typeof partial === 'object' ? partial : {}) }, current, ['anthropicApiKey']);
+  // Gegen die gespeicherten Rohwerte mergen: ein gerade gesperrter
+  // (versiegelter) Key bleibt so erhalten, statt überschrieben zu werden.
+  const current = getAiSettingsRaw();
+  const next = security.mergeKeys({ ...current, ...(partial && typeof partial === 'object' ? partial : {}) }, current, AI_SECRET_KEYS);
   // Ollama-Endpunkt nur als http(s)-URL
   if (next.ollamaEndpoint && !/^https?:\/\/[^\s]+$/i.test(String(next.ollamaEndpoint))) next.ollamaEndpoint = current.ollamaEndpoint;
-  store.set(AI_SETTINGS_KEY, next);
-  return { success: true, settings: security.redactKeys(next, ['anthropicApiKey']) };
+  store.set(AI_SETTINGS_KEY, secretBox.sealFields(next, AI_SECRET_KEYS));
+  return { success: true, settings: security.redactKeys(next, AI_SECRET_KEYS) };
 });
 
 // Verbindungstest — versucht ein triviales JSON-Echo. Schnell & günstig.
