@@ -218,7 +218,7 @@ function AISettings() {
                   type={showKey ? 'text' : 'password'}
                   value={s.anthropicApiKey}
                   onChange={(e) => update({ anthropicApiKey: e.target.value })}
-                  placeholder="sk-ant-..."
+                  placeholder={s.anthropicApiKeySet ? 'Gespeichert – leer lassen zum Behalten' : 'sk-ant-...'}
                   className={`w-full px-3 py-2 pr-10 ${c.bgTertiary} ${c.text} ${c.border} border rounded-lg text-sm outline-none font-mono`}
                 />
                 <button

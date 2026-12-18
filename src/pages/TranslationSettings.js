@@ -201,7 +201,8 @@ function TranslationSettings() {
               value={settings.apiKey}
               onChange={e => save({ ...settings, apiKey: e.target.value })}
               placeholder={
-                settings.service === 'deepl'
+                settings.apiKeySet ? 'Gespeichert – leer lassen zum Behalten'
+                : settings.service === 'deepl'
                   ? 'DeepL API-Key (z. B. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx:fx)'
                   : 'Google Cloud API-Key'
               }
@@ -255,7 +256,7 @@ function TranslationSettings() {
         <h3 className={`text-lg font-semibold ${c.text} mb-3`}>Verbindung testen</h3>
         <button
           onClick={testConnection}
-          disabled={testing || (!settings.apiKey && settings.service !== 'custom')}
+          disabled={testing || (!settings.apiKey && !settings.apiKeySet && settings.service !== 'custom')}
           className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${c.accentBg} ${c.accentHover} text-white disabled:opacity-40`}
         >
           {testing ? 'Teste...' : 'Test senden'}

@@ -81,12 +81,11 @@ const EmailView = ({ email, onBack, onReply, onReplyAll, onForward, currentFolde
   const handleUnsubscribe = async () => {
     if (!fullEmail?.listUnsubscribe || unsubscribing) return;
     const lu = fullEmail.listUnsubscribe;
-    const askConfirm = !lu.oneClick; // bei one-click direkt, sonst kurze Bestätigung
+    // v9.0: Eine Abmelde-Mail bestätigt der Main-Prozess selbst (mit Empfänger
+    // und Betreff). Hier fragen wir nur, bevor eine Webseite geöffnet wird.
+    const askConfirm = !lu.oneClick && !lu.mailto;
     if (askConfirm) {
-      const ok = window.confirm(
-        'Vom Newsletter / dieser Liste abmelden?\n\n' +
-        (lu.http ? 'Es wird ' + (lu.mailto ? 'eine Abmeldungs-Mail gesendet (oder eine Webseite geöffnet).' : 'eine Webseite geöffnet.') : 'Es wird eine Abmeldungs-Mail gesendet.')
-      );
+      const ok = window.confirm('Vom Newsletter / dieser Liste abmelden?\n\nEs wird eine Webseite geöffnet.');
       if (!ok) return;
     }
     setUnsubscribing(true);
@@ -95,7 +94,7 @@ const EmailView = ({ email, onBack, onReply, onReplyAll, onForward, currentFolde
       const result = await window.electronAPI.unsubscribeFromList({
         listUnsubscribe: lu, accountId: activeAccountId
       });
-      setUnsubscribeResult(result);
+      setUnsubscribeResult(result?.canceled ? null : result);
     } catch (e) {
       setUnsubscribeResult({ success: false, error: e.message });
     } finally {

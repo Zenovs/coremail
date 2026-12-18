@@ -95,6 +95,8 @@ const { compareVersions, isTrustedUpdateUrl, isSafePublicHttpsUrl, matchConditio
         buildInvitationReply, findOwnAttendee, parseMailtoUrl } = require('./lib/pure');
 // v7.3.0: Profil-Export/-Import (tests/profileTransfer.test.js)
 const profileTransfer = require('./lib/profileTransfer');
+// v9.0: Prüfungen an der IPC-Grenze (tests/security.test.js)
+const security = require('./lib/security');
 
 // Verschlüsselte Speicherung
 // v4.5.6: Benutzerspezifischer Key statt hardcodiertem String.
@@ -355,6 +357,14 @@ function createWindow() {
 
   const isDev = process.env.NODE_ENV === 'development';
 
+  // v9.0: Browser-Rechte (Kamera, Mikrofon, Standort, HID/USB …) ablehnen —
+  // die App braucht nur «in die Zwischenablage schreiben». Ohne Handler gab
+  // Electron Mikrofon/Kamera unter Linux/Windows ohne Nachfrage frei.
+  const ALLOWED_PERMISSIONS = new Set(['clipboard-sanitized-write']);
+  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => callback(ALLOWED_PERMISSIONS.has(permission)));
+  session.defaultSession.setPermissionCheckHandler((wc, permission) => ALLOWED_PERMISSIONS.has(permission));
+  session.defaultSession.setDevicePermissionHandler(() => false);
+
   // Security: Fenster-Öffnen und Navigation absichern (defense-in-depth).
   // Ein window.open / target=_blank aus einer (bösartigen) Mail darf kein
   // Electron-Fenster mit Node-Kontext öffnen; externe Links gehen in den
@@ -365,10 +375,13 @@ function createWindow() {
     }
     return { action: 'deny' };
   });
+  // v9.0: nur die eigene index.html — vorher war jede file://-URL erlaubt,
+  // eine ins Fenster gezogene HTML-Datei lief dann mit Preload/electronAPI.
+  const appIndexUrl = require('url').pathToFileURL(path.join(__dirname, 'build', 'index.html')).href;
   const allowNavigation = (event, url) => {
     const ok = isDev
       ? url.startsWith('http://localhost:3000')
-      : (url.startsWith('file://') || url.startsWith('data:text/html'));
+      : url.split('#')[0] === appIndexUrl;
     if (!ok) {
       event.preventDefault();
       if (/^https?:\/\//i.test(url) || url.startsWith('mailto:')) shell.openExternal(url);
@@ -1184,7 +1197,7 @@ async function saveToSentFolder(account, mailOptions, context = '', messageId = 
   try {
     if (!account?.imap?.host) return; // Konto ohne IMAP — nichts zu tun
 
-    const streamTransport = nodemailer.createTransport({ streamTransport: true, newline: 'windows' });
+    const streamTransport = nodemailer.createTransport({ streamTransport: true, newline: 'windows', disableFileAccess: true, disableUrlAccess: true });
     // Message-ID der tatsächlich versendeten Mail übernehmen. Ohne das erzeugt
     // dieser zweite Build eine neue — die Kopie im Gesendet-Ordner gehörte dann
     // aus Sicht jedes Clients zu einer anderen Nachricht als die zugestellte,
@@ -1264,6 +1277,10 @@ function getSmtpTransporterForAccount(account) {
       pass: smtp.password
     },
     tls: { rejectUnauthorized: shouldRejectUnauthorized(account) },  // strict by default, opt-in für self-signed via account.allowInsecureTLS
+    // v9.0: nodemailer darf keine lokalen Dateien (path) oder URLs (href) in
+    // Anhänge/Bodies laden — zusätzlich zu security.sanitizeOutgoingMail
+    disableFileAccess: true,
+    disableUrlAccess: true,
     connectionTimeout: 15000,            // 15s to connect
     greetingTimeout:   10000,            // 10s for SMTP greeting
     socketTimeout:     30000,            // 30s per socket operation
@@ -1673,7 +1690,17 @@ ipcMain.handle('app:getSettings', () => {
 });
 
 ipcMain.handle('app:saveSettings', async (event, settings) => {
-  store.set('appSettings', settings);
+  // v9.0: nur einfache Werte; den Download-Ordner setzt ausschliesslich der
+  // Ordner-Dialog (attachment:selectDownloadFolder). Vorher konnte der Renderer
+  // ihn auf z.B. ~/.config/autostart setzen und dort Dateien ablegen/starten.
+  const current = store.get('appSettings', {});
+  const next = {};
+  for (const [key, value] of Object.entries(settings && typeof settings === 'object' ? settings : {})) {
+    if (key === 'downloadPath') continue;
+    if (['string', 'number', 'boolean'].includes(typeof value)) next[key] = value;
+  }
+  if (current.downloadPath) next.downloadPath = current.downloadPath;
+  store.set('appSettings', next);
   return { success: true };
 });
 
@@ -2026,17 +2053,29 @@ ipcMain.handle('search:clearIndex', async () => {
 // Main-Prozess einen POST an interne Hosts (127.0.0.1, 169.254.169.254,
 // LAN, Cloud-Metadaten) absetzen lassen.
 
-ipcMain.handle('mail:unsubscribe', async (event, { listUnsubscribe, accountId }) => {
-  if (!listUnsubscribe) return { success: false, error: 'Keine Unsubscribe-Information' };
-  const { mailto, http, oneClick } = listUnsubscribe;
+// v9.0: Verbindungen nur zu öffentlichen Adressen — geprüft beim
+// Verbindungsaufbau (DNS-Namen, die auf 127.0.0.1/LAN zeigen, und DNS-Rebinding
+// griffen vorher durch, weil nur der Hostname als Text geprüft wurde).
+const publicOnlyHttpsAgent = new https.Agent({ lookup: security.safeLookup });
 
-  // Pfad 1: One-Click POST (RFC 8058) — bevorzugt, nur an sichere öffentliche https-Hosts
+ipcMain.handle('mail:unsubscribe', async (event, payload) => {
+  const { listUnsubscribe, accountId } = payload || {};
+  if (!listUnsubscribe || typeof listUnsubscribe !== 'object') return { success: false, error: 'Keine Unsubscribe-Information' };
+  const http = typeof listUnsubscribe.http === 'string' && /^https?:\/\//i.test(listUnsubscribe.http) ? listUnsubscribe.http : null;
+  const mailto = typeof listUnsubscribe.mailto === 'string' ? listUnsubscribe.mailto : null;
+  const oneClick = listUnsubscribe.oneClick === true;
+
+  // Pfad 1: One-Click POST (RFC 8058) — nur an öffentliche https-Hosts, ohne
+  // Redirects (ein 307 hätte den POST an ein internes Ziel umgeleitet)
   if (http && oneClick && isSafePublicHttpsUrl(http)) {
     try {
       const resp = await fetch(http, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'CoreMail-Desktop' },
-        body: 'List-Unsubscribe=One-Click'
+        body: 'List-Unsubscribe=One-Click',
+        redirect: 'manual',
+        agent: publicOnlyHttpsAgent,
+        timeout: 15000
       });
       if (resp.ok) {
         return { success: true, method: 'http-post', message: 'Erfolgreich abgemeldet' };
@@ -2047,40 +2086,40 @@ ipcMain.handle('mail:unsubscribe', async (event, { listUnsubscribe, accountId })
     }
   }
 
-  // Pfad 2: mailto — leere Mail über das aktive Konto schicken
-  if (mailto && accountId) {
+  // Pfad 2: mailto — genau EIN Empfänger und nur nach Bestätigung im Main-Dialog.
+  // Vorher: Empfängerliste, Betreff und Text frei aus dem Mail-Header, ohne
+  // Rückfrage bei One-Click → Spam/Phishing vom Konto des Nutzers.
+  const unsub = mailto && accountId ? security.parseUnsubscribeMailto(mailto) : null;
+  const account = unsub ? getAccountById(accountId) : null;
+  if (unsub && account && (account.type === 'microsoft' || account.smtp)) {
+    const fromAddr = account.type === 'microsoft'
+      ? account.microsoft?.email
+      : (account.smtp.fromEmail || account.smtp.username);
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      buttons: ['Abbrechen', 'Abmelde-Mail senden'],
+      defaultId: 1,
+      cancelId: 0,
+      noLink: true,
+      title: 'Vom Newsletter abmelden',
+      message: `Abmelde-Mail an ${unsub.to} senden?`,
+      detail: `Von: ${fromAddr || '(dein Konto)'}\nBetreff: ${unsub.subject}`
+        + (unsub.body ? `\n\n${unsub.body.slice(0, 300)}` : '')
+        + '\n\nDie Adresse stammt aus der Newsletter-Mail. Sende nur, wenn sie zum Absender passt.'
+    });
+    if (response !== 1) return { success: false, canceled: true };
     try {
-      const accounts = store.get('accounts', []);
-      const account = accounts.find(a => a.id === accountId);
-      if (account?.smtp) {
-        const url = new URL(mailto);
-        const to = url.pathname || url.href.replace(/^mailto:/, '').split('?')[0];
-        const subject = url.searchParams.get('subject') || 'unsubscribe';
-        const body = url.searchParams.get('body') || '';
-
-        if (account.type === 'microsoft') {
-          await graphRequest(accountId, 'POST', '/me/sendMail', {
-            message: {
-              subject,
-              body: { contentType: 'Text', content: body },
-              toRecipients: [{ emailAddress: { address: to } }]
-            }
-          });
-        } else {
-          const transporter = getSmtpTransporterForAccount(account);
-          await transporter.sendMail({
-            from: account.smtp.fromEmail || account.smtp.username,
-            to, subject, text: body
-          });
-        }
-        return { success: true, method: 'mailto', message: 'Abmeldungs-Mail gesendet an ' + to };
-      }
+      const data = security.sanitizeOutgoingMail({ to: unsub.to, subject: unsub.subject, text: unsub.body });
+      if (account.type === 'microsoft') await sendGraphMail(accountId, data);
+      else await sendSmtpMail(account, data, 'Abmeldung');
+      return { success: true, method: 'mailto', message: 'Abmeldungs-Mail gesendet an ' + unsub.to };
     } catch (e) {
       console.error('[Unsubscribe] mailto-Fehler:', e.message);
+      if (!http) return { success: false, error: e.message };
     }
   }
 
-  // Pfad 3: Fallback — Browser öffnen für User-Bestätigung
+  // Pfad 3: Fallback — Browser öffnen für User-Bestätigung (nur http/https)
   if (http) {
     try {
       await shell.openExternal(http);
@@ -2141,23 +2180,51 @@ ipcMain.handle('signatures:load', async () => {
 });
 
 // === ATTACHMENT DOWNLOAD ===
+// v9.0: Herkunftsmarkierung wie ein Browser-Download — Windows (Mark-of-the-Web)
+// aktiviert damit SmartScreen und die geschützte Ansicht von Office, macOS
+// Gatekeeper. Best effort: Dateisysteme ohne ADS/xattr ignorieren den Fehler.
+async function markAsDownloaded(filePath) {
+  try {
+    if (process.platform === 'win32') {
+      await fs.promises.writeFile(`${filePath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n');
+    } else if (process.platform === 'darwin') {
+      const stamp = Math.floor(Date.now() / 1000).toString(16);
+      await new Promise(resolve => require('child_process').execFile('xattr',
+        ['-w', 'com.apple.quarantine', `0081;${stamp};CoreMail Desktop;`, filePath], () => resolve()));
+    }
+  } catch (_) {}
+}
+
+// Pfade, die attachment:saveAll in dieser Sitzung geschrieben hat — nur diese
+// darf attachment:openFile öffnen (vorher: jede Datei im Download-Ordner).
+const savedAttachmentPaths = new Set();
+
 ipcMain.handle('attachment:saveAll', async (event, attachments) => {
   const settings = store.get('appSettings', {});
   const downloadPath = settings.downloadPath || app.getPath('downloads');
-  
+  if (!Array.isArray(attachments)) return { success: false, error: 'Ungültige Anhänge' };
+
   const results = [];
   for (const att of attachments) {
+    // Basisname ohne Bidi-/Steuerzeichen; gleichnamige Dateien werden nicht
+    // mehr stillschweigend überschrieben, sondern «name (1).pdf»
+    const safeFilename = security.uniqueFilename(
+      security.sanitizeAttachmentFilename(att?.filename),
+      name => fs.existsSync(path.join(downloadPath, name))
+    );
     try {
-      // path.basename() verhindert Path-Traversal (z.B. ../../../etc/passwd)
-      const safeFilename = path.basename(att.filename || 'anhang');
+      if (typeof att?.content !== 'string') throw new Error('Kein Inhalt');
       const filePath = path.join(downloadPath, safeFilename);
       const buffer = Buffer.from(att.content, 'base64');
       // async statt writeFileSync — grosse Anhänge blockierten sonst den
-      // gesamten Main-Prozess für die Dauer des Disk-Writes
-      await fs.promises.writeFile(filePath, buffer);
+      // gesamten Main-Prozess für die Dauer des Disk-Writes. flag 'wx':
+      // niemals eine bestehende Datei überschreiben.
+      await fs.promises.writeFile(filePath, buffer, { flag: 'wx' });
+      await markAsDownloaded(filePath);
+      savedAttachmentPaths.add(path.resolve(filePath));
       results.push({ filename: safeFilename, success: true, path: filePath });
     } catch (error) {
-      results.push({ filename: att.filename, success: false, error: error.message });
+      results.push({ filename: safeFilename, success: false, error: error.message });
     }
   }
   return { success: true, results };
@@ -2165,16 +2232,28 @@ ipcMain.handle('attachment:saveAll', async (event, attachments) => {
 
 ipcMain.handle('attachment:openFile', async (event, filePath) => {
   try {
-    // Security: nur Dateien aus dem konfigurierten Download-Ordner öffnen —
-    // sonst könnte der Renderer eine beliebige Systemdatei mit dem OS-Handler
-    // starten (z.B. zuvor via attachment:saveAll geschriebene Payload).
-    const settings = store.get('appSettings', {});
-    const downloadPath = settings.downloadPath || app.getPath('downloads');
-    if (!isPathInside(filePath, downloadPath)) {
-      return { success: false, error: 'Datei liegt ausserhalb des Download-Ordners' };
+    if (typeof filePath !== 'string' || !savedAttachmentPaths.has(path.resolve(filePath))) {
+      return { success: false, error: 'Nur eben gespeicherte Anhänge können geöffnet werden' };
     }
-    await shell.openPath(filePath);
-    return { success: true };
+    // v9.0: ausführbare Typen nur nach ausdrücklicher Bestätigung im Main-
+    // Dialog (vom Renderer nicht zu umgehen); Standard ist «Abbrechen».
+    if (security.isDangerousFile(filePath)) {
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        buttons: ['Abbrechen', 'Trotzdem öffnen'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        title: 'Möglicherweise gefährlicher Anhang',
+        message: `«${path.basename(filePath)}» kann Programme ausführen.`,
+        detail: 'Öffne solche Dateien nur, wenn du den Absender kennst und den Anhang erwartet hast. '
+          + 'Betrüger tarnen Schadsoftware oft als Rechnung oder Lieferschein.\n\n'
+          + 'Die Datei liegt bereits im Download-Ordner.'
+      });
+      if (response !== 1) return { success: false, canceled: true };
+    }
+    const openErr = await shell.openPath(filePath);
+    return openErr ? { success: false, error: openErr } : { success: true };
   } catch (error) {
     return { success: false, error: error.message };
   }
@@ -2187,6 +2266,8 @@ ipcMain.handle('attachment:selectDownloadFolder', async () => {
   });
   
   if (!result.canceled && result.filePaths.length > 0) {
+    // v9.0: Main speichert den gewählten Ordner selbst (siehe app:saveSettings)
+    store.set('appSettings', { ...store.get('appSettings', {}), downloadPath: result.filePaths[0] });
     return { success: true, path: result.filePaths[0] };
   }
   return { success: false, canceled: true };
@@ -2221,7 +2302,13 @@ ipcMain.handle('accounts:save', async (event, data) => {
       if (!newIds.has(id)) releaseImapConnection(id, true);
     }
 
-    store.set('accounts', data.accounts);
+    // v9.0: Der Renderer kennt keine Passwörter mehr (accounts:load liefert nur
+    // passwordSet). Leere Passwortfelder behalten den gespeicherten Wert.
+    const storedById = new Map(prevAccounts.map(a => [a.id, a]));
+    const accountsToStore = (Array.isArray(data.accounts) ? data.accounts : [])
+      .map(acc => security.mergeAccountSecrets(acc, storedById.get(acc?.id)));
+
+    store.set('accounts', accountsToStore);
     store.set('categories', data.categories);
     invalidateAccountsCache();
     return { success: true };
@@ -2254,7 +2341,8 @@ ipcMain.handle('accounts:load', async () => {
 
     return {
       success: true,
-      accounts,
+      // v9.0: ohne Passwörter — der Renderer sieht nur passwordSet
+      accounts: accounts.map(security.redactAccount),
       categories: store.get('categories', [
         { id: 'work', name: 'Arbeit', color: '#3b82f6' },
         { id: 'personal', name: 'Privat', color: '#22c55e' },
@@ -2440,12 +2528,16 @@ ipcMain.handle('settings:load', async () => {
 
 // === IMAP OPERATIONS ===
 
+// v9.0: Beim Bearbeiten eines Kontos schickt das Formular ein leeres Passwort
+// (der Renderer kennt es nicht) — dann das gespeicherte verwenden.
+const storedAccountPart = (accountId, part) => (accountId ? getAccountById(accountId)?.[part] : undefined);
+
 ipcMain.handle('imap:test', async (event, settings) => {
   try {
     const config = {
       imap: {
         user: settings.username,
-        password: settings.password,
+        password: security.resolveTestPassword(settings, storedAccountPart(settings.accountId, 'imap')),
         host: settings.host,
         port: parseInt(settings.port),
         tls: settings.tls !== false,
@@ -2824,8 +2916,9 @@ ipcMain.handle('imap:fetchEmail', async (event, uid) => {
 
 // === SMTP OPERATIONS ===
 
-ipcMain.handle('smtp:send', async (event, emailData) => {
+ipcMain.handle('smtp:send', async (event, rawEmailData) => {
   const smtpSettings = store.get('smtpSettings');
+  const emailData = security.sanitizeOutgoingMail(rawEmailData);
   
   if (!smtpSettings) {
     return { success: false, error: 'Keine SMTP-Einstellungen konfiguriert' };
@@ -2841,6 +2934,8 @@ ipcMain.handle('smtp:send', async (event, emailData) => {
         pass: smtpSettings.password
       },
       // Timeouts wie im Konto-Pfad — ein hängender Server liess den Send sonst endlos offen
+      disableFileAccess: true,
+      disableUrlAccess: true,
       connectionTimeout: 15000,
       greetingTimeout: 15000,
       socketTimeout: 30000
@@ -2854,7 +2949,7 @@ ipcMain.handle('smtp:send', async (event, emailData) => {
       subject: emailData.subject,
       text: emailData.text,
       html: emailData.html,
-      attachments: (emailData.attachments || []).map(a => ({ ...a, encoding: 'base64' }))
+      attachments: emailData.attachments
     };
 
     await transporter.sendMail(mailOptions);
@@ -2867,52 +2962,52 @@ ipcMain.handle('smtp:send', async (event, emailData) => {
 
 // Send email for specific account
 // v1.10.0: OAuth2 support for SMTP
+// v9.0: ein SMTP-Sendeweg für sofortige und zeitversetzte Mails (vorher drei
+// Kopien). emailData ist bereits durch security.sanitizeOutgoingMail gelaufen.
+async function sendSmtpMail(account, emailData, context = '') {
+  // Signature is inserted by the frontend into the editor; use body as-is.
+  const finalHtml = emailData.html || `<p>${(emailData.text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '</p><p>')}</p>`;
+  const { transporter, fromEmail: defaultFrom } = getSmtpTransporterForAccount(account);
+
+  // v2.8.2: Allow per-email sender name override
+  let fromEmail = defaultFrom;
+  if (emailData.fromName !== undefined) {
+    const emailAddr = account.smtp.fromEmail || account.smtp.username;
+    fromEmail = emailData.fromName ? `"${emailData.fromName}" <${emailAddr}>` : emailAddr;
+  }
+
+  const mailOptions = {
+    from: fromEmail,
+    to: emailData.to,
+    cc: emailData.cc || undefined,
+    bcc: emailData.bcc || undefined,
+    subject: emailData.subject,
+    text: emailData.text || '',
+    html: finalHtml,
+    attachments: emailData.attachments,
+    // Threading headers — set when replying/forwarding
+    ...(emailData.inReplyTo  && { inReplyTo:  emailData.inReplyTo }),
+    ...(emailData.references && { references: emailData.references }),
+  };
+
+  const sendInfo = await transporter.sendMail(mailOptions);
+  // v6.9.0: Empfänger fürs Adress-Autocomplete merken
+  learnContactsFromSend(emailData);
+  // v2.8.4: Kopie in den IMAP-Gesendet-Ordner — fire-and-forget, damit die
+  // Sende-Antwort nicht am Upload der Anhänge hängt.
+  saveToSentFolder(account, mailOptions, context || emailData.subject || '(kein Betreff)', sendInfo?.messageId);
+  return sendInfo;
+}
+
+// Send email for specific account
+// v1.10.0: OAuth2 support for SMTP
 ipcMain.handle('smtp:sendForAccount', async (event, accountId, emailData) => {
   const account = getAccountById(accountId);
-  
   if (!account) {
     return { success: false, error: 'Konto nicht gefunden' };
   }
-
-  // Signature is inserted by the frontend into the editor; use body as-is.
-  const finalHtml = emailData.html || `<p>${(emailData.text || '').replace(/\n/g, '</p><p>')}</p>`;
-  const finalText = emailData.text || '';
-
   try {
-    // v1.10.0: Use OAuth2-aware SMTP transporter
-    const { transporter, fromEmail: defaultFrom } = getSmtpTransporterForAccount(account);
-
-    // v2.8.2: Allow per-email sender name override
-    let fromEmail = defaultFrom;
-    if (emailData.fromName !== undefined) {
-      const emailAddr = account.smtp.fromEmail || account.smtp.username;
-      const safeName = (emailData.fromName || '').replace(/["\\\r\n]/g, '').trim();
-      fromEmail = safeName ? `"${safeName}" <${emailAddr}>` : emailAddr;
-    }
-
-    const mailOptions = {
-      from: fromEmail,
-      to: emailData.to,
-      cc: emailData.cc || undefined,
-      bcc: emailData.bcc || undefined,
-      subject: emailData.subject,
-      text: finalText,
-      html: finalHtml,
-      attachments: (emailData.attachments || []).map(a => ({ ...a, encoding: 'base64' })),
-      // Threading headers — set when replying/forwarding
-      ...(emailData.inReplyTo  && { inReplyTo:  emailData.inReplyTo }),
-      ...(emailData.references && { references: emailData.references }),
-    };
-
-    const sendInfo = await transporter.sendMail(mailOptions);
-
-    // v6.9.0: Empfänger fürs Adress-Autocomplete merken
-    learnContactsFromSend(emailData);
-
-    // v2.8.4: Kopie in den IMAP-Gesendet-Ordner — fire-and-forget, damit die
-    // Sende-Antwort nicht am Upload der Anhänge hängt.
-    saveToSentFolder(account, mailOptions, emailData.subject || '(kein Betreff)', sendInfo?.messageId);
-
+    await sendSmtpMail(account, security.sanitizeOutgoingMail(emailData));
     return { success: true, message: 'E-Mail erfolgreich gesendet!' };
   } catch (error) {
     console.error('SMTP Fehler:', error);
@@ -2928,7 +3023,9 @@ ipcMain.handle('smtp:test', async (event, settings) => {
       secure: settings.secure !== false,
       auth: {
         user: settings.username,
-        pass: settings.password
+        pass: settings.passwordFromImap && !settings.password
+          ? security.resolveTestPassword({}, storedAccountPart(settings.accountId, 'imap'))
+          : security.resolveTestPassword(settings, storedAccountPart(settings.accountId, 'smtp'))
       },
       tls: { rejectUnauthorized: !(settings.allowInsecureTLS === true) }
     });
@@ -3189,7 +3286,7 @@ function isGraphNotFound(error) {
 // archive funktionieren direkt als destinationId beim /move-Aufruf.
 ipcMain.handle('graph:trashEmail', async (event, accountId, messageId) => {
   try {
-    const result = await graphRequest(accountId, 'POST', `/me/messages/${messageId}/move`, {
+    const result = await graphRequest(accountId, 'POST', `/me/messages/${gid(messageId)}/move`, {
       destinationId: 'deleteditems'
     });
     return { success: true, newId: result?.id, destFolder: 'deleteditems' };
@@ -3205,7 +3302,7 @@ ipcMain.handle('graph:trashEmail', async (event, accountId, messageId) => {
 
 ipcMain.handle('graph:archiveEmail', async (event, accountId, messageId) => {
   try {
-    const result = await graphRequest(accountId, 'POST', `/me/messages/${messageId}/move`, {
+    const result = await graphRequest(accountId, 'POST', `/me/messages/${gid(messageId)}/move`, {
       destinationId: 'archive'
     });
     return { success: true, newId: result?.id, destFolder: 'archive' };
@@ -3349,7 +3446,7 @@ ipcMain.handle('imap:deleteFolder', async (event, accountId, folderName) => {
 ipcMain.handle('graph:createFolder', async (event, accountId, folderName, parentId) => {
   try {
     const endpoint = parentId
-      ? `/me/mailFolders/${parentId}/childFolders`
+      ? `/me/mailFolders/${gid(parentId)}/childFolders`
       : `/me/mailFolders`;
     const result = await graphRequest(accountId, 'POST', endpoint, { displayName: folderName });
     return { success: true, folder: result };
@@ -3361,7 +3458,7 @@ ipcMain.handle('graph:createFolder', async (event, accountId, folderName, parent
 
 ipcMain.handle('graph:renameFolder', async (event, accountId, folderId, newName) => {
   try {
-    await graphRequest(accountId, 'PATCH', `/me/mailFolders/${folderId}`, { displayName: newName });
+    await graphRequest(accountId, 'PATCH', `/me/mailFolders/${gid(folderId)}`, { displayName: newName });
     return { success: true };
   } catch (e) {
     console.error('[Graph] renameFolder:', e.message);
@@ -3371,7 +3468,7 @@ ipcMain.handle('graph:renameFolder', async (event, accountId, folderId, newName)
 
 ipcMain.handle('graph:deleteFolder', async (event, accountId, folderId) => {
   try {
-    await graphRequest(accountId, 'DELETE', `/me/mailFolders/${folderId}`);
+    await graphRequest(accountId, 'DELETE', `/me/mailFolders/${gid(folderId)}`);
     return { success: true };
   } catch (e) {
     console.error('[Graph] deleteFolder:', e.message);
@@ -3875,6 +3972,11 @@ async function getGraphAccessToken(accountId) {
   }
 }
 
+// v9.0: IDs aus dem Renderer als einzelnes Pfadsegment kodieren — sonst
+// erreichte ein «../» oder «?» beliebige Graph-Endpunkte im Token-Scope.
+const gid = (value) => encodeURIComponent(String(value ?? ''));
+const gint = (value, fallback, max) => Math.min(Math.max(parseInt(value, 10) || fallback, 0), max);
+
 async function graphRequest(accountId, method, apiPath, body, extraHeaders = {}, _retryCount = 0) {
   const token = await getGraphAccessToken(accountId);
 
@@ -4022,7 +4124,7 @@ ipcMain.handle('graph:fetchEmails', async (event, accountId, { folder = 'INBOX',
     const select = 'id,subject,from,toRecipients,ccRecipients,receivedDateTime,isRead,hasAttachments,bodyPreview';
     const data = await graphRequest(
       accountId, 'GET',
-      `/me/mailFolders/${graphFolder}/messages?$top=${limit}&$skip=${skip}&$select=${select}&$orderby=receivedDateTime desc`
+      `/me/mailFolders/${gid(graphFolder)}/messages?$top=${gint(limit, 50, 1000)}&$skip=${gint(skip, 0, 1000000)}&$select=${select}&$orderby=receivedDateTime desc`
     );
     const emails = (data?.value || []).map(normalizeGraphEmail);
     // v6.9.0: Absender fürs Adress-Autocomplete merken
@@ -4115,7 +4217,7 @@ async function fetchGraphInvitation(accountId, messageId, message) {
   try {
     const detail = await graphRequest(
       accountId, 'GET',
-      `/me/messages/${messageId}?$select=id,meetingMessageType,isOutOfDate&$expand=event`,
+      `/me/messages/${gid(messageId)}?$select=id,meetingMessageType,isOutOfDate&$expand=event`,
       undefined,
       { 'Prefer': 'outlook.timezone="UTC"' }
     );
@@ -4170,7 +4272,7 @@ ipcMain.handle('graph:fetchEmail', async (event, accountId, messageId) => {
     // internetMessageHeaders zusätzlich anfragen für List-Unsubscribe-Erkennung
     const data = await graphRequest(
       accountId, 'GET',
-      `/me/messages/${messageId}?$select=id,subject,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,isRead,hasAttachments,body,internetMessageHeaders&$expand=attachments`
+      `/me/messages/${gid(messageId)}?$select=id,subject,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,isRead,hasAttachments,body,internetMessageHeaders&$expand=attachments`
     );
 
     // List-Unsubscribe aus Graph-internetMessageHeaders extrahieren
@@ -4225,59 +4327,62 @@ ipcMain.handle('graph:fetchEmail', async (event, accountId, messageId) => {
 });
 
 // --- IPC: Graph – Send email ---
+// v9.0: ein Graph-Sendeweg für sofortige und zeitversetzte Mails — geplante
+// Microsoft-Mails verloren vorher CC, BCC, Anhänge und Threading-Header.
+async function sendGraphMail(accountId, emailData) {
+  const parseAddrs = (str) => (str || '').split(/[,;]/).map(s => s.trim()).filter(Boolean)
+    .map(addr => {
+      const match = addr.match(/^(.*?)\s*<([^>]+)>\s*$/);
+      if (match) return { emailAddress: { name: match[1].trim(), address: match[2].trim() } };
+      return { emailAddress: { address: addr.trim() } };
+    });
+
+  // Attachments: Graph /sendMail supports up to 3 MB per file.
+  // Files are loaded as base64 in the renderer (FileReader.readAsDataURL → split(',')[1]).
+  const GRAPH_ATTACH_LIMIT = 3 * 1024 * 1024; // 3 MB in bytes
+  const rawAttachments = emailData.attachments || [];
+  const oversized = rawAttachments.filter(a => {
+    // base64 string length × 0.75 ≈ byte size
+    const approxBytes = (a.content?.length || 0) * 0.75;
+    return approxBytes > GRAPH_ATTACH_LIMIT;
+  });
+  if (oversized.length > 0) {
+    throw new Error(`Anhang zu gross für Microsoft 365 (max. 3 MB pro Datei): ${oversized.map(a => a.filename).join(', ')}. Bitte die Datei zuerst in OneDrive hochladen und den Link teilen.`);
+  }
+
+  const graphAttachments = rawAttachments.map(a => ({
+    '@odata.type': '#microsoft.graph.fileAttachment',
+    name: a.filename,
+    contentType: a.contentType || 'application/octet-stream',
+    contentBytes: a.content, // already base64
+  }));
+
+  // Threading headers for replies
+  const internetMessageHeaders = [];
+  if (emailData.inReplyTo)  internetMessageHeaders.push({ name: 'In-Reply-To', value: emailData.inReplyTo });
+  if (emailData.references) internetMessageHeaders.push({ name: 'References',  value: emailData.references });
+
+  const message = {
+    subject: emailData.subject || '(Kein Betreff)',
+    body: {
+      contentType: emailData.html ? 'html' : 'text',
+      content: emailData.html || emailData.text || ''
+    },
+    toRecipients:  parseAddrs(emailData.to),
+    ccRecipients:  parseAddrs(emailData.cc),
+    bccRecipients: parseAddrs(emailData.bcc),
+    ...(graphAttachments.length > 0 && { attachments: graphAttachments }),
+    ...(internetMessageHeaders.length > 0 && { internetMessageHeaders }),
+  };
+
+  await graphRequest(accountId, 'POST', '/me/sendMail', { message, saveToSentItems: true });
+  // v6.9.0: Empfänger fürs Adress-Autocomplete merken
+  learnContactsFromSend(emailData);
+}
+
 ipcMain.handle('graph:sendEmail', async (event, accountId, emailData) => {
   try {
-    const parseAddrs = (str) => (str || '').split(/[,;]/).map(s => s.trim()).filter(Boolean)
-      .map(addr => {
-        const match = addr.match(/^(.*?)\s*<([^>]+)>\s*$/);
-        if (match) return { emailAddress: { name: match[1].trim(), address: match[2].trim() } };
-        return { emailAddress: { address: addr.trim() } };
-      });
-
-    // Attachments: Graph /sendMail supports up to 3 MB per file.
-    // Files are loaded as base64 in the renderer (FileReader.readAsDataURL → split(',')[1]).
-    const GRAPH_ATTACH_LIMIT = 3 * 1024 * 1024; // 3 MB in bytes
-    const rawAttachments = emailData.attachments || [];
-    const oversized = rawAttachments.filter(a => {
-      // base64 string length × 0.75 ≈ byte size
-      const approxBytes = (a.content?.length || 0) * 0.75;
-      return approxBytes > GRAPH_ATTACH_LIMIT;
-    });
-    if (oversized.length > 0) {
-      return {
-        success: false,
-        error: `Anhang zu gross für Microsoft 365 (max. 3 MB pro Datei): ${oversized.map(a => a.filename).join(', ')}. Bitte die Datei zuerst in OneDrive hochladen und den Link teilen.`
-      };
-    }
-
-    const graphAttachments = rawAttachments.map(a => ({
-      '@odata.type': '#microsoft.graph.fileAttachment',
-      name: a.filename,
-      contentType: a.contentType || 'application/octet-stream',
-      contentBytes: a.content, // already base64
-    }));
-
-    // Threading headers for replies
-    const internetMessageHeaders = [];
-    if (emailData.inReplyTo)  internetMessageHeaders.push({ name: 'In-Reply-To', value: emailData.inReplyTo });
-    if (emailData.references) internetMessageHeaders.push({ name: 'References',  value: emailData.references });
-
-    const message = {
-      subject: emailData.subject || '(Kein Betreff)',
-      body: {
-        contentType: emailData.html ? 'html' : 'text',
-        content: emailData.html || emailData.text || ''
-      },
-      toRecipients:  parseAddrs(emailData.to),
-      ccRecipients:  parseAddrs(emailData.cc),
-      bccRecipients: parseAddrs(emailData.bcc),
-      ...(graphAttachments.length > 0 && { attachments: graphAttachments }),
-      ...(internetMessageHeaders.length > 0 && { internetMessageHeaders }),
-    };
-
-    await graphRequest(accountId, 'POST', '/me/sendMail', { message, saveToSentItems: true });
-    // v6.9.0: Empfänger fürs Adress-Autocomplete merken
-    learnContactsFromSend(emailData);
+    await sendGraphMail(accountId, security.sanitizeOutgoingMail(emailData));
     return { success: true };
   } catch (error) {
     console.error('[Graph] sendEmail:', error.message);
@@ -4288,7 +4393,7 @@ ipcMain.handle('graph:sendEmail', async (event, accountId, emailData) => {
 // --- IPC: Graph – Delete email ---
 ipcMain.handle('graph:deleteEmail', async (event, accountId, messageId) => {
   try {
-    await graphRequest(accountId, 'DELETE', `/me/messages/${messageId}`);
+    await graphRequest(accountId, 'DELETE', `/me/messages/${gid(messageId)}`);
     return { success: true };
   } catch (error) {
     if (isGraphNotFound(error)) {
@@ -4303,7 +4408,7 @@ ipcMain.handle('graph:deleteEmail', async (event, accountId, messageId) => {
 // --- IPC: Graph – Mark as read/unread ---
 ipcMain.handle('graph:markAsRead', async (event, accountId, messageId, isRead) => {
   try {
-    await graphRequest(accountId, 'PATCH', `/me/messages/${messageId}`, { isRead });
+    await graphRequest(accountId, 'PATCH', `/me/messages/${gid(messageId)}`, { isRead });
     return { success: true };
   } catch (error) {
     console.error('[Graph] markAsRead:', error.message);
@@ -4314,7 +4419,7 @@ ipcMain.handle('graph:markAsRead', async (event, accountId, messageId, isRead) =
 // --- IPC: Graph – Move email ---
 ipcMain.handle('graph:moveEmail', async (event, accountId, messageId, destinationFolderId) => {
   try {
-    const result = await graphRequest(accountId, 'POST', `/me/messages/${messageId}/move`, {
+    const result = await graphRequest(accountId, 'POST', `/me/messages/${gid(messageId)}/move`, {
       destinationId: destinationFolderId
     });
     return { success: true, newId: result?.id };
@@ -4365,7 +4470,7 @@ ipcMain.handle('graph:listFolders', async (event, accountId) => {
           try {
             const childData = await graphRequest(
               accountId, 'GET',
-              `/me/mailFolders/${f.id}/childFolders?$top=100`
+              `/me/mailFolders/${gid(f.id)}/childFolders?$top=100`
             );
             folder.children = (childData?.value || []).map(mapFolder);
           } catch (_) {
@@ -4559,12 +4664,14 @@ const TRANSLATION_DEFAULTS = {
   enabledLanguages: ['DE', 'EN'],
 };
 
+// v9.0: API-Key bleibt im Main — der Renderer sieht nur apiKeySet
 ipcMain.handle('translation:getSettings', async () => {
-  return { ...TRANSLATION_DEFAULTS, ...store.get(TRANSLATION_KEY, {}) };
+  return security.redactKeys({ ...TRANSLATION_DEFAULTS, ...store.get(TRANSLATION_KEY, {}) }, ['apiKey']);
 });
 
 ipcMain.handle('translation:saveSettings', async (event, settings) => {
-  store.set(TRANSLATION_KEY, settings);
+  if (!settings || typeof settings !== 'object') return { success: false, error: 'Ungültige Einstellungen' };
+  store.set(TRANSLATION_KEY, security.mergeKeys(settings, store.get(TRANSLATION_KEY, {}), ['apiKey']));
   return { success: true };
 });
 
@@ -4656,51 +4763,17 @@ async function processScheduledEmails() {
 
   for (const email of due) {
     try {
-      const emailData = {
-        fromName: email.fromName,
-        to: email.to, cc: email.cc, bcc: email.bcc,
-        subject: email.subject, text: email.text, html: email.html,
-        attachments: (email.attachments || []).map(a => ({ ...a, encoding: 'base64' })),
-      };
+      // v9.0: gleiche Sendewege wie beim Sofort-Versand; ältere Queue-Einträge
+      // laufen nochmals durch den Filter
+      const emailData = security.sanitizeOutgoingMail(email);
       let result;
       if (email.accountType === 'microsoft') {
-        result = await graphRequest(email.accountId, 'POST', '/me/sendMail', {
-          message: {
-            subject: emailData.subject || '(Kein Betreff)',
-            body: { contentType: emailData.html ? 'html' : 'text', content: emailData.html || emailData.text || '' },
-            toRecipients: (emailData.to || '').split(/[,;]/).map(s => s.trim()).filter(Boolean).map(addr => {
-              const m = addr.match(/^(.*?)\s*<([^>]+)>\s*$/);
-              return m ? { emailAddress: { name: m[1].trim(), address: m[2].trim() } } : { emailAddress: { address: addr } };
-            }),
-          },
-          saveToSentItems: true,
-        });
+        await sendGraphMail(email.accountId, emailData);
         result = { success: true };
       } else {
         const account = getAccountById(email.accountId);
         if (account && account.smtp) {
-          // v6.9.6: zentraler, gehärteter Transporter (TLS-Policy, Timeouts,
-          // fromEmail/displayName) — der Inline-Transporter hier umging die
-          // v6.9.2-TLS-Härtung und hatte keine Timeouts (hängender Versand
-          // blockierte den ganzen Scheduled-Tick).
-          const { transporter, fromEmail: defaultFrom } = getSmtpTransporterForAccount(account);
-          // Pro-Mail-Absendername-Override wie beim Sofort-Versand (v2.8.2) —
-          // sonst verliert eine zeitversetzte Mail den im Compose gewählten Namen.
-          let fromEmail = defaultFrom;
-          if (emailData.fromName !== undefined) {
-            const emailAddr = account.smtp.fromEmail || account.smtp.username;
-            const safeName = (emailData.fromName || '').replace(/["\\\r\n]/g, '').trim();
-            fromEmail = safeName ? `"${safeName}" <${emailAddr}>` : emailAddr;
-          }
-          const mailOptions = {
-            from: fromEmail, to: emailData.to, cc: emailData.cc, bcc: emailData.bcc,
-            subject: emailData.subject, text: emailData.text, html: emailData.html,
-            attachments: (email.attachments || []).map(a => ({ ...a, encoding: 'base64' })),
-          };
-          const sendInfo = await transporter.sendMail(mailOptions);
-          // v6.13.1: Auch zeitversetzte Mails gehören in den Gesendet-Ordner —
-          // dieser Pfad hat die Kopie bisher komplett ausgelassen.
-          saveToSentFolder(account, mailOptions, `Geplant: ${emailData.subject || '(kein Betreff)'}`, sendInfo?.messageId);
+          await sendSmtpMail(account, emailData, `Geplant: ${emailData.subject || '(kein Betreff)'}`);
           result = { success: true };
         }
       }
@@ -4739,7 +4812,16 @@ async function processScheduledEmails() {
 
 ipcMain.handle('scheduled:add', async (event, emailData) => {
   const scheduled = store.get(SCHEDULED_KEY, []);
-  scheduled.push({ ...emailData, id: `sch_${Date.now()}` });
+  const sendAt = Number(emailData?.sendAt);
+  if (!Number.isFinite(sendAt)) return { success: false, error: 'Ungültiger Sendezeitpunkt' };
+  // v9.0: nur gefilterte Mail-Felder in die Queue (keine path/href-Anhänge)
+  scheduled.push({
+    ...security.sanitizeOutgoingMail(emailData),
+    accountId: String(emailData.accountId || ''),
+    accountType: emailData.accountType === 'microsoft' ? 'microsoft' : 'imap',
+    sendAt,
+    id: `sch_${Date.now()}`
+  });
   store.set(SCHEDULED_KEY, scheduled);
   return { success: true };
 });
@@ -4926,16 +5008,16 @@ async function applyImapRuleAction(connection, account, folder, email, action) {
 async function applyGraphRuleAction(account, folder, email, action) {
   try {
     if (action.type === 'markRead') {
-      await graphRequest(account.id, 'PATCH', `/me/messages/${email.uid}`, { isRead: true });
+      await graphRequest(account.id, 'PATCH', `/me/messages/${gid(email.uid)}`, { isRead: true });
       return { seen: true };
     }
     if (action.type === 'delete') {
-      await graphRequest(account.id, 'DELETE', `/me/messages/${email.uid}`);
+      await graphRequest(account.id, 'DELETE', `/me/messages/${gid(email.uid)}`);
       return { removed: true };
     }
     if (action.type === 'moveToFolder' && action.folder && action.folder !== folder) {
       // Bei Graph ist action.folder die Folder-ID
-      await graphRequest(account.id, 'POST', `/me/messages/${email.uid}/move`, { destinationId: action.folder });
+      await graphRequest(account.id, 'POST', `/me/messages/${gid(email.uid)}/move`, { destinationId: action.folder });
       return { removed: true };
     }
     if (action.type === 'snoozeHours' && action.hours > 0) {
@@ -5053,7 +5135,7 @@ ipcMain.handle('rules:applyNow', async (event, accountId, folder = 'INBOX') => {
   if (account.type === 'microsoft') {
     try {
       const data = await graphRequest(accountId, 'GET',
-        `/me/mailFolders/${folder === 'INBOX' ? 'inbox' : folder}/messages?$select=id,subject,from,toRecipients,ccRecipients,isRead&$top=200`
+        `/me/mailFolders/${gid(folder === 'INBOX' ? 'inbox' : folder)}/messages?$select=id,subject,from,toRecipients,ccRecipients,isRead&$top=200`
       );
       const emails = (data.value || []).map(m => ({
         uid: m.id,
@@ -5175,7 +5257,7 @@ ipcMain.handle('calendar:updateEvent', async (event, accountId, eventId, eventDa
       isAllDay: eventData.isAllDay || false,
       location: eventData.location ? { displayName: eventData.location } : undefined,
     };
-    await graphRequest(accountId, 'PATCH', `/me/events/${eventId}`, body);
+    await graphRequest(accountId, 'PATCH', `/me/events/${gid(eventId)}`, body);
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -5184,7 +5266,7 @@ ipcMain.handle('calendar:updateEvent', async (event, accountId, eventId, eventDa
 
 ipcMain.handle('calendar:deleteEvent', async (event, accountId, eventId) => {
   try {
-    await graphRequest(accountId, 'DELETE', `/me/events/${eventId}`);
+    await graphRequest(accountId, 'DELETE', `/me/events/${gid(eventId)}`);
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -5206,7 +5288,7 @@ ipcMain.handle('calendar:respondToEvent', async (event, accountId, eventId, resp
   if (!action) return { success: false, error: `Unbekannte Antwort: ${response}` };
   if (!eventId)  return { success: false, error: 'Kein Termin zur Einladung gefunden' };
   try {
-    await graphRequest(accountId, 'POST', `/me/events/${eventId}/${action}`, {
+    await graphRequest(accountId, 'POST', `/me/events/${gid(eventId)}/${action}`, {
       comment: options.comment || '',
       sendResponse: options.sendResponse !== false
     });
@@ -5556,12 +5638,16 @@ function parseAiJson(text) {
   }
 }
 
-ipcMain.handle('ai:getSettings', async () => ({ success: true, settings: getAiSettings() }));
+// v9.0: API-Key bleibt im Main — der Renderer sieht nur anthropicApiKeySet
+ipcMain.handle('ai:getSettings', async () => ({ success: true, settings: security.redactKeys(getAiSettings(), ['anthropicApiKey']) }));
 
 ipcMain.handle('ai:saveSettings', async (event, partial) => {
-  const next = { ...getAiSettings(), ...(partial || {}) };
+  const current = getAiSettings();
+  const next = security.mergeKeys({ ...current, ...(partial && typeof partial === 'object' ? partial : {}) }, current, ['anthropicApiKey']);
+  // Ollama-Endpunkt nur als http(s)-URL
+  if (next.ollamaEndpoint && !/^https?:\/\/[^\s]+$/i.test(String(next.ollamaEndpoint))) next.ollamaEndpoint = current.ollamaEndpoint;
   store.set(AI_SETTINGS_KEY, next);
-  return { success: true, settings: next };
+  return { success: true, settings: security.redactKeys(next, ['anthropicApiKey']) };
 });
 
 // Verbindungstest — versucht ein triviales JSON-Echo. Schnell & günstig.

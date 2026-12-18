@@ -134,7 +134,10 @@ function AccountManager() {
       smtp: {
         ...f.smtp,
         username: f.imap.username,
-        password: f.imap.password
+        password: f.imap.password,
+        // v9.0: Der Renderer kennt gespeicherte Passwörter nicht — Main
+        // übernimmt dann das IMAP-Passwort beim Speichern/Testen.
+        passwordFromImap: !f.imap.password && !!f.imap.passwordSet
       }
     }));
   };
@@ -226,14 +229,14 @@ function AccountManager() {
 
   const handleTestImap = async () => {
     setTesting(t => ({ ...t, imap: true }));
-    const result = await window.electronAPI.testImap({ ...accountForm.imap, allowInsecureTLS: accountForm.allowInsecureTLS });
+    const result = await window.electronAPI.testImap({ ...accountForm.imap, allowInsecureTLS: accountForm.allowInsecureTLS, accountId: editingAccount });
     setTestResults(r => ({ ...r, imap: result }));
     setTesting(t => ({ ...t, imap: false }));
   };
 
   const handleTestSmtp = async () => {
     setTesting(t => ({ ...t, smtp: true }));
-    const result = await window.electronAPI.testSmtp({ ...accountForm.smtp, allowInsecureTLS: accountForm.allowInsecureTLS });
+    const result = await window.electronAPI.testSmtp({ ...accountForm.smtp, allowInsecureTLS: accountForm.allowInsecureTLS, accountId: editingAccount });
     setTestResults(r => ({ ...r, smtp: result }));
     setTesting(t => ({ ...t, smtp: false }));
   };
@@ -657,7 +660,7 @@ function AccountManager() {
                       <input type="email" placeholder="E-Mail-Adresse" value={accountForm.imap.username}
                         onChange={e => handleEmailChange(e.target.value)}
                         className={`px-3 py-2 rounded-lg ${c.input} text-sm`} />
-                      <input type="password" placeholder="Passwort" value={accountForm.imap.password}
+                      <input type="password" placeholder={accountForm.imap.passwordSet ? 'Gespeichert – leer lassen zum Behalten' : 'Passwort'} value={accountForm.imap.password}
                         onChange={e => setAccountForm(f => ({ ...f, imap: { ...f.imap, password: e.target.value }}))}
                         className={`px-3 py-2 rounded-lg ${c.input} text-sm`} />
                     </div>
@@ -699,7 +702,7 @@ function AccountManager() {
                       <input type="text" placeholder="Benutzername" value={accountForm.smtp.username}
                         onChange={e => setAccountForm(f => ({ ...f, smtp: { ...f.smtp, username: e.target.value }}))}
                         className={`px-3 py-2 rounded-lg ${c.input} text-sm`} />
-                      <input type="password" placeholder="Passwort" value={accountForm.smtp.password}
+                      <input type="password" placeholder={accountForm.smtp.passwordFromImap ? 'Wie IMAP-Passwort' : accountForm.smtp.passwordSet ? 'Gespeichert – leer lassen zum Behalten' : 'Passwort'} value={accountForm.smtp.password}
                         onChange={e => setAccountForm(f => ({ ...f, smtp: { ...f.smtp, password: e.target.value }}))}
                         className={`px-3 py-2 rounded-lg ${c.input} text-sm`} />
                       <input type="email" placeholder="Absender E-Mail" value={accountForm.smtp.fromEmail}

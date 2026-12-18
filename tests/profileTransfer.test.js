@@ -102,3 +102,21 @@ test('mergeProfile: neue Konten hinzu, gleiche Konten ersetzt mit lokaler id', (
   assert.deepEqual(r.msalCaches, { acc_ms: '{"tok":1}' });
   assert.deepEqual(r.importedAccountIds.sort(), ['acc_local', 'acc_ms']);
 });
+
+test('mergeProfile: importierte Konten werden auf erwartete Typen gebracht (v9.0)', () => {
+  const r = mergeProfile({ accounts: [], categories: [] }, {
+    accounts: [{
+      id: 'acc_x', name: 'X', type: 'evil', allowInsecureTLS: 'yes', futureFlag: true,
+      imap: { host: 'imap.x.ch', port: 993, password: { path: '/etc/passwd' }, tls: false, extra: 'weg' },
+      hooks: { onLoad: 'boom' }
+    }],
+    categories: [{ id: 'c1', name: 'Kat', color: 'red;background:url(x)' }]
+  });
+  const acc = r.accounts[0];
+  assert.equal(acc.type, 'imap');
+  assert.equal(acc.allowInsecureTLS, false);
+  assert.equal(acc.futureFlag, true);
+  assert.equal(acc.hooks, undefined);
+  assert.deepEqual(acc.imap, { host: 'imap.x.ch', port: '993', password: '', tls: false });
+  assert.equal(r.categories.find(c => c.id === 'c1').color, '#8b5cf6');
+});
