@@ -36,6 +36,7 @@
     "dist": "electron-builder",
     "test": "node --test tests/*.test.js",
     "typecheck": "tsc -p tsconfig.json",
+    "test:e2e": "node tests/e2e/run.js",
     "postinstall": "electron-builder install-app-deps"
   },
   "build": {

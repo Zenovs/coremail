@@ -8,6 +8,9 @@ const fs = require('fs');
 const https = require('https');
 const path = require('path');
 
+// Projektwurzel (bzw. app.asar) — dieses Modul liegt eine Ebene tiefer in main/.
+const APP_ROOT = path.join(__dirname, '..');
+
 // Gemeinsame Abhängigkeiten aus main.js — gesetzt durch init()
 let getMainWindow, store;
 
@@ -22,7 +25,7 @@ function getIconPath() {
     const locations = [
       path.join(process.resourcesPath, 'icon.png'),
       path.join(process.resourcesPath, 'app.asar', 'assets', 'icon.png'),
-      path.join(__dirname, 'assets', 'icon.png')
+      path.join(APP_ROOT, 'assets', 'icon.png')
     ];
     for (const loc of locations) {
       if (fs.existsSync(loc)) {
@@ -30,7 +33,7 @@ function getIconPath() {
       }
     }
   }
-  return path.join(__dirname, 'assets', 'icon.png');
+  return path.join(APP_ROOT, 'assets', 'icon.png');
 }
 
 // v2.3.0: Get notification icon (transparent background)
@@ -41,7 +44,7 @@ function getNotificationIconPath() {
     const locations = [
       path.join(process.resourcesPath, iconName),
       path.join(process.resourcesPath, 'app.asar', 'assets', iconName),
-      path.join(__dirname, 'assets', iconName)
+      path.join(APP_ROOT, 'assets', iconName)
     ];
     for (const loc of locations) {
       if (fs.existsSync(loc)) {
@@ -50,7 +53,7 @@ function getNotificationIconPath() {
     }
   }
   
-  const devPath = path.join(__dirname, 'assets', iconName);
+  const devPath = path.join(APP_ROOT, 'assets', iconName);
   if (fs.existsSync(devPath)) {
     return devPath;
   }
@@ -168,11 +171,11 @@ function getIconPathForTheme(themeName) {
     if (fs.existsSync(fallbackPath)) {
       return fallbackPath;
     }
-    // Last fallback: try __dirname (unpacked)
-    return path.join(__dirname, 'build', 'icons', 'themes', iconFile);
+    // Last fallback: unpacked app directory
+    return path.join(APP_ROOT, 'build', 'icons', 'themes', iconFile);
   } else {
     // Development mode
-    return path.join(__dirname, 'public', 'icons', 'themes', iconFile);
+    return path.join(APP_ROOT, 'public', 'icons', 'themes', iconFile);
   }
 }
 

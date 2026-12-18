@@ -276,6 +276,35 @@ test('APPEND in den Gesendet-Ordner und Ordnerverwaltung', async () => {
   }
 });
 
+test('withMailbox: bereits geöffneter Ordner sieht Mails anderer Verbindungen', async () => {
+  // Eigener Server: der Gesendet-Ordner muss anfangs leer sein.
+  const srv = await startServer({ plugins: ['ID', 'NAMESPACE', 'SPECIAL-USE', 'UIDPLUS'], storage: storage() });
+  const p = srv.server.address().port;
+  const pooled = await imap.openImap(settingsFor(p));
+  const other = await imap.openImap(settingsFor(p));
+  try {
+    assert.equal(await imap.withMailbox(pooled, 'Sent', (box) => box.exists), 0);
+    await other.append('Sent', Buffer.from(rawMail({ subject: 'Kopie', messageId: '<kopie@example.org>' })), ['\\Seen']);
+    // Gleiche Verbindung, Ordner noch ausgewählt — der Zähler muss trotzdem stimmen
+    assert.equal(await imap.withMailbox(pooled, 'Sent', (box) => box.exists), 1);
+    const subjects = await imap.withMailbox(pooled, 'Sent', async () =>
+      (await pooled.fetchAll('1:*', { envelope: true })).map((m) => m.envelope.subject));
+    assert.deepEqual(subjects, ['Kopie']);
+    // lockMailbox (für Aufrufer mit eigener Sperre) frischt ebenso auf
+    await other.append('Sent', Buffer.from(rawMail({ subject: 'Kopie 2', messageId: '<kopie2@example.org>' })), ['\\Seen']);
+    const lock = await imap.lockMailbox(pooled, 'Sent');
+    try {
+      assert.equal(pooled.mailbox.exists, 2);
+    } finally {
+      lock.release();
+    }
+  } finally {
+    await imap.logoutQuietly(pooled);
+    await imap.logoutQuietly(other);
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
 test('Falsches Passwort: verständliche Meldung', async () => {
   await assert.rejects(
     imap.openImap({ ...settingsFor(port), pass: 'falsch' }),

@@ -35,6 +35,10 @@ jobs:
       - name: Run tests
         run: npm test
 
+      # v9.0: Typprüfung Main-Prozess + IPC-Vertrag (types/ipc.d.ts)
+      - name: Typecheck
+        run: npm run typecheck
+
       - name: Build React
         run: npm run react-build
         env:

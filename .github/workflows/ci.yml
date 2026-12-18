@@ -1,0 +1,54 @@
+name: CI
+
+# Prüft jeden Push und Pull Request: Unit-Tests, Typprüfung, bekannte Lücken
+# in Abhängigkeiten und die End-to-End-Tests mit der echten App.
+on:
+  push:
+    branches: [initial-code]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Virtueller Bildschirm für Electron
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      - name: Abhängigkeiten installieren
+        run: npm ci
+
+      - name: Unit-Tests
+        run: npm test
+
+      - name: Typprüfung (Main-Prozess, IPC-Vertrag)
+        run: npm run typecheck
+
+      - name: Bekannte Sicherheitslücken in Abhängigkeiten
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Oberfläche bauen
+        run: npm run react-build
+
+      - name: End-to-End-Tests (echte App, unsichtbar)
+        run: xvfb-run -a npm run test:e2e

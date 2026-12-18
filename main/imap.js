@@ -533,7 +533,7 @@ ipcMain.handle('imap:fetchEmailsFromFolder', async (event, accountId, folder, op
     return await withImapAccount(account, async (client) => {
       let lock;
       try {
-        lock = await client.getMailboxLock(folder);
+        lock = await imapClient.lockMailbox(client, folder);
       } catch (err) {
         if (imapClient.isConnectionError(err)) throw err;
         return { success: false, error: `Ordner "${folder}" konnte nicht geöffnet werden` };

@@ -42,3 +42,18 @@ test('package.json "main" zeigt auf den Main-Prozess', () => {
   assert.equal(pkg.main, 'main.js');
   assert.ok(isPackaged(pkg.main));
 });
+
+test('Module unter main/ suchen Dateien relativ zur Projektwurzel', () => {
+  // Beim Aufteilen von main.js (v9.0) zeigte __dirname plötzlich auf main/ —
+  // Fenster-, Benachrichtigungs- und Theme-Icons wurden nicht mehr gefunden.
+  const offenders = [];
+  for (const file of fs.readdirSync(path.join(ROOT, 'main')).filter((f) => f.endsWith('.js'))) {
+    const source = fs.readFileSync(path.join(ROOT, 'main', file), 'utf8');
+    for (const line of source.split('\n')) {
+      if (/\b__dirname\b/.test(line) && !/path\.join\(__dirname,\s*'\.\.'\)/.test(line) && !/^\s*\/\//.test(line)) {
+        offenders.push(`main/${file}: ${line.trim()}`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, []);
+});
