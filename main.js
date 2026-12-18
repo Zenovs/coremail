@@ -101,6 +101,8 @@ const profileTransfer = require('./lib/profileTransfer');
 const security = require('./lib/security');
 // v9.0: signierte Updates (tests/updateVerify.test.js)
 const updateVerify = require('./lib/updateVerify');
+// v9.0: CSP der Oberfläche (lib/csp.js)
+const { contentSecurityPolicy } = require('./lib/csp');
 // v9.0: Geheimnisse unter Linux einzeln mit dem Schlüsselbund versiegeln (tests/secretBox.test.js)
 const { createSecretBox } = require('./lib/secretBox');
 const secretBox = createSecretBox({ safeStorage });
@@ -324,28 +326,15 @@ function searchEmailsFTS({ query, accountIds = [], limit = 50 }) {
 // Security: Strict Content-Security-Policy for renderer (defense-in-depth).
 // Allowed: self for scripts/styles/images/fonts, data: for inline images, https: for tracker-image opt-in.
 // External fetches (Microsoft Graph, GitHub API, Google Fonts) are explicitly listed.
+// v9.0: CSP aus lib/csp.js (gleiche Quelle wie das <meta> im Vite-Build).
+// Produktion ohne 'unsafe-inline'/'unsafe-eval' bei Skripten.
 function setupCSP() {
-  const isDev = process.env.NODE_ENV === 'development';
-  // 'unsafe-eval' braucht nur der react-scripts-Dev-Server. Im Production-Build
-  // wird es entfernt, damit eingeschleuster Code nicht per eval() laufen kann.
-  const scriptSrc = isDev
-    ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-    : "script-src 'self' 'unsafe-inline'; ";
+  const policy = contentSecurityPolicy({ dev: process.env.NODE_ENV === 'development' });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({
       responseHeaders: {
         ...details.responseHeaders,
-        'Content-Security-Policy': [
-          "default-src 'self'; " +
-          scriptSrc +
-          "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; " +
-          "font-src 'self' data: https://fonts.gstatic.com; " +
-          "img-src 'self' data: blob: https: http:; " + // Mail-Bilder erlauben (sind in Iframe-Sandbox)
-          "connect-src 'self' https://api.github.com https://graph.microsoft.com https://login.microsoftonline.com https://*.outlook.com; " +
-          "frame-src 'self' data:; " + // EmailHtmlFrame nutzt srcDoc (data:)
-          "object-src 'none'; " +
-          "base-uri 'none'"
-        ]
+        'Content-Security-Policy': [policy]
       }
     });
   });

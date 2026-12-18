@@ -5,10 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="theme-color" content="#f3f2f1" />
   <meta name="description" content="CoreMail Desktop - Minimaler E-Mail-Client" />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <title>CoreMail Desktop</title>
-  <script src="%PUBLIC_URL%/theme-boot.js"></script>
+  <!-- Klassisches (nicht-Modul-)Skript: läuft vor React und setzt den Hell/Dunkel-Modus -->
+  <script src="./theme-boot.js"></script>
   <style>
     * {
       margin: 0;
@@ -29,5 +28,6 @@
 </head>
 <body>
   <div id="root"></div>
+  <script type="module" src="/src/index.jsx"></script>
 </body>
 </html>

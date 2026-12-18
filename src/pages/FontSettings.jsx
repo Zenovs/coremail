@@ -1,40 +1,27 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Checkmark, TextFont, View } from '@carbon/icons-react';
 import { useTheme } from '../context/ThemeContext';
 
-// v1.11.0: Google Fonts selection
+// v1.11.0: Schriftauswahl — v9.0: alle Schriften lokal gebündelt (src/styles/fonts.js)
 const GOOGLE_FONTS = [
-  { id: 'inter', name: 'Inter', family: 'Inter', weight: '400;500;600;700' },
-  { id: 'roboto', name: 'Roboto', family: 'Roboto', weight: '400;500;700' },
-  { id: 'opensans', name: 'Open Sans', family: 'Open+Sans', weight: '400;500;600;700' },
-  { id: 'lato', name: 'Lato', family: 'Lato', weight: '400;700' },
-  { id: 'montserrat', name: 'Montserrat', family: 'Montserrat', weight: '400;500;600;700' },
-  { id: 'poppins', name: 'Poppins', family: 'Poppins', weight: '400;500;600;700' },
-  { id: 'sourcesans', name: 'Source Sans 3', family: 'Source+Sans+3', weight: '400;500;600;700' },
-  { id: 'raleway', name: 'Raleway', family: 'Raleway', weight: '400;500;600;700' },
-  { id: 'ubuntu', name: 'Ubuntu', family: 'Ubuntu', weight: '400;500;700' },
-  { id: 'nunito', name: 'Nunito', family: 'Nunito', weight: '400;500;600;700' },
-  { id: 'firacode', name: 'Fira Code', family: 'Fira+Code', weight: '400;500;600;700' },
-  { id: 'jetbrains', name: 'JetBrains Mono', family: 'JetBrains+Mono', weight: '400;500;600;700' },
+  { id: 'inter', name: 'Inter' },
+  { id: 'roboto', name: 'Roboto' },
+  { id: 'opensans', name: 'Open Sans' },
+  { id: 'lato', name: 'Lato' },
+  { id: 'montserrat', name: 'Montserrat' },
+  { id: 'poppins', name: 'Poppins' },
+  { id: 'sourcesans', name: 'Source Sans 3' },
+  { id: 'raleway', name: 'Raleway' },
+  { id: 'ubuntu', name: 'Ubuntu' },
+  { id: 'nunito', name: 'Nunito' },
+  { id: 'firacode', name: 'Fira Code' },
+  { id: 'jetbrains', name: 'JetBrains Mono' },
 ];
 
-// Load Google Font dynamically
+// Schrift anwenden (Name beibehalten: App.jsx ruft applySavedFont beim Start)
 export const loadGoogleFont = (fontId) => {
   const font = GOOGLE_FONTS.find(f => f.id === fontId);
   if (!font) return;
-
-  const existingLink = document.getElementById('google-font-link');
-  if (existingLink) {
-    existingLink.remove();
-  }
-
-  const link = document.createElement('link');
-  link.id = 'google-font-link';
-  link.rel = 'stylesheet';
-  link.href = `https://fonts.googleapis.com/css2?family=${font.family}:wght@${font.weight}&display=swap`;
-  document.head.appendChild(link);
-
-  // Apply font to body
   document.body.style.fontFamily = `"${font.name}", system-ui, -apple-system, sans-serif`;
 };
 
@@ -54,19 +41,6 @@ function FontSettings() {
   const c = currentTheme.colors;
   const [selectedFont, setSelectedFont] = useState(getCurrentFont());
   const [previewText, setPreviewText] = useState('Dies ist ein Beispieltext zur Vorschau der Schriftart.');
-
-  useEffect(() => {
-    // Load all fonts for preview (skip if already injected)
-    GOOGLE_FONTS.forEach(font => {
-      const id = `google-font-preview-${font.id}`;
-      if (document.getElementById(id)) return;
-      const link = document.createElement('link');
-      link.id = id;
-      link.rel = 'stylesheet';
-      link.href = `https://fonts.googleapis.com/css2?family=${font.family}:wght@400;500;600;700&display=swap`;
-      document.head.appendChild(link);
-    });
-  }, []);
 
   const handleFontChange = (fontId) => {
     setSelectedFont(fontId);
