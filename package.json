@@ -230,6 +230,7 @@
   "overrides": {
     "glob": "^15.0.8",
     "tar": "^8.1.9",
+    "node-gyp": "^13.2.0",
     "rimraf": "^6.1.5",
     "@electron/asar": {
       "minimatch": "^11.0.18"
