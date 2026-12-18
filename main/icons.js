@@ -76,7 +76,7 @@ function syncSystemIcons() {
     // Only update if app version changed (avoids unnecessary network requests)
     if (storedVersion === APP_VERSION) return;
 
-    const downloadFile = (url, dest) => new Promise((resolve) => {
+    const downloadFile = (url, dest) => new Promise(/** @param {(v?: unknown) => void} resolve */ (resolve) => {
       const file = fs.createWriteStream(dest);
       https.get(url, (res) => {
         res.pipe(file);

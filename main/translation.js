@@ -61,6 +61,7 @@ ipcMain.handle('translation:translate', async (event, { text, targetLang }) => {
         const errBody = await res.text();
         return { success: false, error: `DeepL Fehler ${res.status}: ${errBody}` };
       }
+      /** @type {{ translations?: Array<{ text?: string }> }} */
       const data = await res.json();
       const translatedText = data?.translations?.[0]?.text || '';
       return { success: true, translatedText };
@@ -77,6 +78,7 @@ ipcMain.handle('translation:translate', async (event, { text, targetLang }) => {
         const errBody = await res.text();
         return { success: false, error: `Google Fehler ${res.status}: ${errBody}` };
       }
+      /** @type {{ data?: { translations?: Array<{ translatedText?: string }> } }} */
       const data = await res.json();
       const translatedText = data?.data?.translations?.[0]?.translatedText || '';
       return { success: true, translatedText };
@@ -92,6 +94,7 @@ ipcMain.handle('translation:translate', async (event, { text, targetLang }) => {
         const errBody = await res.text();
         return { success: false, error: `API Fehler ${res.status}: ${errBody}` };
       }
+      /** @type {{ translatedText?: string, text?: string, result?: string }} */
       const data = await res.json();
       const translatedText = data?.translatedText || data?.text || data?.result || '';
       if (!translatedText) return { success: false, error: 'Antwort enthält kein Übersetzungsfeld' };

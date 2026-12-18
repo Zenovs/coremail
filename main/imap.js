@@ -11,6 +11,14 @@ const security = require('../lib/security');
 const { extractInvitation, normalizeAttachments } = require('../lib/pure');
 const { simpleParser } = require('mailparser');
 
+// mailparser liefert To/Cc als Array, wenn der Header mehrfach vorkommt —
+// dann hat das Feld selbst kein .text und die Adressen gingen verloren.
+/** @param {import('mailparser').AddressObject | import('mailparser').AddressObject[] | undefined} field */
+function addressText(field) {
+  if (Array.isArray(field)) return field.map(a => a.text).filter(Boolean).join(', ');
+  return field?.text || '';
+}
+
 // Gemeinsame Abhängigkeiten aus main.js — gesetzt durch init()
 let SECRETS_LOCKED_MESSAGE, addLogEntry, extractListUnsubscribe, getAccountById, getCachedAccounts, getMainWindow, learnContactsFromEmails, runRulesOnFetchedEmails, showNotification, store, withOwnInvitationReply;
 
@@ -79,10 +87,12 @@ async function saveToSentFolder(account, mailOptions, context = '', messageId = 
     // und Threading/Undo/Snooze (Suche per Message-ID) griffen ins Leere.
     const info = await streamTransport.sendMail(messageId ? { ...mailOptions, messageId } : mailOptions);
     const chunks = [];
+    // streamTransport ohne buffer:true liefert immer einen Stream
+    const stream = /** @type {import('stream').Readable} */ (info.message);
     await new Promise((resolve, reject) => {
-      info.message.on('data', c => chunks.push(c));
-      info.message.on('end', resolve);
-      info.message.on('error', reject);
+      stream.on('data', c => chunks.push(c));
+      stream.on('end', resolve);
+      stream.on('error', reject);
     });
     // Einzelne LF im Body (der Editor liefert Unix-Umbrüche) auf CRLF ziehen —
     // `newline: 'windows'` deckt nur die Struktur ab, nicht den Nutztext.
@@ -266,8 +276,8 @@ ipcMain.handle('imap:fetchEmailForAccount', async (event, accountId, uid, folder
         uid,
         subject: parsed.subject || '(Kein Betreff)',
         from: parsed.from?.text || 'Unbekannt',
-        to: parsed.to?.text || '',
-        cc: parsed.cc?.text || '',
+        to: addressText(parsed.to),
+        cc: addressText(parsed.cc),
         // v6.11.0: für Undo/Snooze (Suche per Message-ID)
         messageId: parsed.messageId || null,
         date: parsed.date || new Date(),
@@ -533,7 +543,7 @@ ipcMain.handle('imap:fetchEmailsFromFolder', async (event, accountId, folder, op
           return { success: true, emails: [], folder, total: 0, hasMore: false };
         }
         const dated = await client.fetchAll('1:*', { uid: true, internalDate: true });
-        dated.sort((a, b) => new Date(b.internalDate || 0) - new Date(a.internalDate || 0));
+        dated.sort((a, b) => new Date(b.internalDate || 0).getTime() - new Date(a.internalDate || 0).getTime());
         const page = limit > 0 ? dated.slice(offset, offset + limit) : dated.slice(offset);
 
         let messages = [];
@@ -646,7 +656,7 @@ ipcMain.handle('search:globalSearch', async (event, searchParams) => {
                   from: p.from?.text || 'Unbekannt',
                   fromName: p.from?.value?.[0]?.name || p.from?.text?.split('<')[0]?.trim() || 'Unbekannt',
                   fromEmail: p.from?.value?.[0]?.address || '',
-                  to: p.to?.text || '',
+                  to: addressText(p.to),
                   date: p.date || message.internalDate || new Date(),
                   seen: imapClient.hasFlag(message, '\\Seen'),
                   flagged: imapClient.hasFlag(message, '\\Flagged'),
@@ -671,7 +681,7 @@ ipcMain.handle('search:globalSearch', async (event, searchParams) => {
   const results = accountResults.flat();
 
   // Sort results by date (newest first)
-  results.sort((a, b) => new Date(b.date) - new Date(a.date));
+  results.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
   return {
     success: true,
@@ -697,7 +707,7 @@ function matchesFilters(parsed, meta, filters, searchTerm) {
   // Additional text matching for better precision
   const subject = (parsed.subject || '').toLowerCase();
   const from = (parsed.from?.text || '').toLowerCase();
-  const to = (parsed.to?.text || '').toLowerCase();
+  const to = addressText(parsed.to).toLowerCase();
   const body = (parsed.text || '').toLowerCase();
   const html = (parsed.html || '').toLowerCase();
   
@@ -722,7 +732,7 @@ function getMatchedFields(parsed, searchTerm) {
   if ((parsed.from?.text || '').toLowerCase().includes(searchTerm)) {
     matched.push('from');
   }
-  if ((parsed.to?.text || '').toLowerCase().includes(searchTerm)) {
+  if (addressText(parsed.to).toLowerCase().includes(searchTerm)) {
     matched.push('to');
   }
   if ((parsed.text || '').toLowerCase().includes(searchTerm) ||

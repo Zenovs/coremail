@@ -25,7 +25,7 @@ async function markAsDownloaded(filePath) {
       await fs.promises.writeFile(`${filePath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n');
     } else if (process.platform === 'darwin') {
       const stamp = Math.floor(Date.now() / 1000).toString(16);
-      await new Promise(resolve => require('child_process').execFile('xattr',
+      await new Promise(/** @param {(v?: unknown) => void} resolve */ resolve => require('child_process').execFile('xattr',
         ['-w', 'com.apple.quarantine', `0081;${stamp};CoreMail Desktop;`, filePath], () => resolve()));
     }
   } catch (_) {}

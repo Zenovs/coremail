@@ -74,6 +74,7 @@ async function checkForUpdates(silent = false) {
     clearTimeout(timer);
 
     if (!resp.ok) throw new Error(`GitHub API HTTP ${resp.status}`);
+    /** @type {{ tag_name?: string, assets?: Array<{ name?: string, browser_download_url?: string }>, html_url?: string, body?: string, published_at?: string }} */
     const release = await resp.json();
 
     const latestVersion = String(release.tag_name || '').replace(/^v/, '');
@@ -440,7 +441,7 @@ ipcMain.handle('update:getBackups', async () => {
           date: stats.mtime.toISOString()
         };
       })
-      .sort((a, b) => new Date(b.date) - new Date(a.date));
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
     
     return { success: true, backups };
   } catch (error) {

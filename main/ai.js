@@ -84,6 +84,7 @@ async function aiComplete({ system = '', user = '', maxTokens = 1500, temperatur
       });
       clearTimeout(timer);
       if (!resp.ok) throw new Error(`Ollama HTTP ${resp.status}`);
+      /** @type {{ message?: { content?: string } }} */
       const data = await resp.json();
       const text = data?.message?.content || '';
       return parseAiJson(text);
@@ -145,6 +146,7 @@ async function aiComplete({ system = '', user = '', maxTokens = 1500, temperatur
       }
       throw new Error(`Anthropic HTTP ${resp.status}: ${errBody.slice(0, 200)}`);
     }
+    /** @type {{ content?: Array<{ type: string, text?: string }> }} */
     const data = await resp.json();
     const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
     return parseAiJson(text);
@@ -217,6 +219,7 @@ ipcMain.handle('ai:listOllamaModels', async (event, endpoint) => {
     const resp = await fetch(base + '/api/tags', { signal: controller.signal });
     clearTimeout(timer);
     if (!resp.ok) return { success: false, error: `HTTP ${resp.status}` };
+    /** @type {{ models?: Array<{ name: string }> }} */
     const data = await resp.json();
     return { success: true, models: (data?.models || []).map(m => m.name) };
   } catch (e) {

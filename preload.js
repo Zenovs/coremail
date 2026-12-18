@@ -1,6 +1,11 @@
+// @ts-check
+// Brücke zur Oberfläche: nur diese Funktionen sieht der Renderer als
+// window.electronAPI. Der Vertrag (Parameter, Rückgaben) steht in
+// types/ipc.d.ts; `npm run typecheck` prüft diese Datei dagegen.
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('electronAPI', {
+/** @type {import('./types/ipc').ElectronAPI} */
+const electronAPI = {
   // App Info (v1.2)
   getVersion: () => ipcRenderer.invoke('app:getVersion'),
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
@@ -187,4 +192,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   calendarImportInvitation: (accountId, invitation) => ipcRenderer.invoke('calendar:importInvitation', accountId, invitation),
   // v8.1: Zu-/Absage per iMIP-Antwortmail (IMAP-Konten)
   calendarReplyInvitation: (accountId, payload) => ipcRenderer.invoke('calendar:replyInvitation', accountId, payload),
-});
+};
+
+contextBridge.exposeInMainWorld('electronAPI', electronAPI);

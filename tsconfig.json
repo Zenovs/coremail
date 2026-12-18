@@ -1,0 +1,19 @@
+{
+  // Typprüfung für den Main-Prozess und die Preload-Brücke (JavaScript mit
+  // JSDoc, kein Build-Schritt): `npm run typecheck`.
+  // Die Oberfläche (src/) baut Vite; sie ist hier nicht enthalten.
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "target": "es2023",
+    "lib": ["es2023"],
+    "types": ["node"],
+    "strict": false,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["main.js", "preload.js", "main/**/*.js", "lib/**/*.js", "types/**/*.d.ts"]
+}

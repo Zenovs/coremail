@@ -222,6 +222,7 @@ ipcMain.handle('msauth:startLogin', async (event, { clientId }) => {
     const userResp = await fetch('https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName', {
       headers: { 'Authorization': `Bearer ${result.accessToken}` }
     });
+    /** @type {{ mail?: string, userPrincipalName?: string, displayName?: string }} */
     const userInfo = await userResp.json();
     const email = userInfo.mail || userInfo.userPrincipalName || result.account.username || '';
     const displayName = userInfo.displayName || email;
@@ -230,7 +231,7 @@ ipcMain.handle('msauth:startLogin', async (event, { clientId }) => {
     const tempId = `ms_${Date.now()}`;
     store.set(`msalCache_${tempId}`, secretBox.seal(pca.getTokenCache().serialize()));
 
-    const tenantId = result.account?.tenantId || result.idTokenClaims?.tid || null;
+    const tenantId = result.account?.tenantId || /** @type {{ tid?: string }} */ (result.idTokenClaims)?.tid || null;
     return { success: true, email, displayName, tempId, clientId, tenantId };
   } catch (error) {
     console.error('[MSAuth] Login error:', error.message);
@@ -470,6 +471,7 @@ ipcMain.handle('graph:fetchEmail', async (event, accountId, messageId) => {
       id: att.id
     })));
 
+    /** @type {ReturnType<typeof normalizeGraphEmail> & Record<string, any>} */
     const email = {
       ...normalizeGraphEmail(data),
       html: data.body?.contentType?.toLowerCase() === 'html' ? data.body.content : null,

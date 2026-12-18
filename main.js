@@ -26,7 +26,7 @@ const Store = require('electron-store');
 // EPIPE) that bubble up from the connection pool when the server closes a kept-alive
 // connection. These are transient network events — log them, don't crash.
 const SILENT_ERRORS = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNREFUSED']);
-process.on('uncaughtException', (err) => {
+process.on('uncaughtException', (/** @type {NodeJS.ErrnoException} */ err) => {
   const msg = err?.message || '';
   if (
     SILENT_ERRORS.has(err?.code) ||
@@ -44,7 +44,7 @@ process.on('uncaughtException', (err) => {
   throw err;
 });
 
-process.on('unhandledRejection', (reason) => {
+process.on('unhandledRejection', (/** @type {any} */ reason) => {
   const msg = reason?.message || String(reason);
   if (
     SILENT_ERRORS.has(reason?.code) ||
