@@ -7,6 +7,7 @@
 //   - shell.openPath / shell.openExternal werden nur protokolliert
 //   - safeStorage kann vorgetäuscht werden (CM_FAKE_SS_BACKEND, CM_FAKE_SS_KEY),
 //     damit der Schlüsselbund des Rechners unberührt bleibt
+//   - Kamera/Mikrofon sind virtuell (Chromium-Testgerät)
 //
 // Ergebnisse gehen als «E2E-CHECK {json}» auf stdout; run.js wertet sie aus.
 const Module = require('node:module');
@@ -99,6 +100,10 @@ Module._load = function (request, ...rest) {
 
 const report = (record) => process.stdout.write(`E2E-CHECK ${JSON.stringify(record)}\n`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Virtuelle Kamera/Mikrofon: ohne Gerät (CI-Runner) bricht getUserMedia mit
+// «NotFoundError» ab, bevor die App über die Berechtigung entscheidet.
+require('electron').app.commandLine.appendSwitch('use-fake-device-for-media-stream');
 
 require(path.join(ROOT, 'main.js'));
 const { app } = require('electron');
