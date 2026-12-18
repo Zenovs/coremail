@@ -40,7 +40,7 @@
   "build": {
     "appId": "com.coremail.desktop",
     "productName": "CoreMail Desktop",
-    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "artifactName": "CoreMail-Desktop-${version}-${arch}.${ext}",
     "extends": null,
     "directories": {
       "output": "dist"
@@ -191,7 +191,6 @@
     "electron-store": "^8.1.0",
     "imap-simple": "^5.1.0",
     "mailparser": "^3.10.0",
-    "node-fetch": "^2.7.0",
     "nodemailer": "^10.1.7"
   },
   "devDependencies": {

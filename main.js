@@ -10,7 +10,9 @@ const Store = require('electron-store');
 const imapSimple = require('imap-simple');
 const { simpleParser } = require('mailparser');
 const nodemailer = require('nodemailer');
-const fetch = require('node-fetch');
+// v9.0: eingebautes fetch (Node/undici) statt node-fetch
+const { Readable } = require('stream');
+const { pipeline: streamPipeline } = require('stream/promises');
 
 
 
@@ -90,13 +92,23 @@ const APP_VERSION = require('./package.json').version;
 const GITHUB_REPO = 'Zenovs/coremail';
 
 // v7.0: sicherheitskritische pure Functions — extrahiert und getestet (tests/pure.test.js)
-const { compareVersions, isTrustedUpdateUrl, isSafePublicHttpsUrl, matchCondition, matchRule,
+const { compareVersions, isSafePublicHttpsUrl, matchCondition, matchRule,
         parseICalendar, isCalendarPart, normalizeAttachments, extractInvitation,
         buildInvitationReply, findOwnAttendee, parseMailtoUrl } = require('./lib/pure');
 // v7.3.0: Profil-Export/-Import (tests/profileTransfer.test.js)
 const profileTransfer = require('./lib/profileTransfer');
 // v9.0: Prüfungen an der IPC-Grenze (tests/security.test.js)
 const security = require('./lib/security');
+// v9.0: signierte Updates (tests/updateVerify.test.js)
+const updateVerify = require('./lib/updateVerify');
+
+// Eingebautes fetch meldet Netzwerkfehler nur als «fetch failed»; der
+// eigentliche Grund (ECONNREFUSED, ENOTFOUND, …) steckt in e.cause.
+function networkErrorMessage(e) {
+  const cause = e && e.cause;
+  if (cause && (cause.code || cause.message)) return `${e.message} (${cause.code || cause.message})`;
+  return (e && e.message) || String(e);
+}
 
 // Verschlüsselte Speicherung
 // v4.5.6: Benutzerspezifischer Key statt hardcodiertem String.
@@ -1369,6 +1381,13 @@ function getPlatformAssetMatcher() {
   return null;
 }
 
+// v9.0: Der Update-Zustand liegt im Main-Prozess. Der Renderer sagt nur noch
+// «herunterladen» bzw. «installieren»; URL, Dateiname und Pfad stammen
+// ausschliesslich aus dem eigenen GitHub-Check. Vorher reichte der Renderer
+// sie durch (z.B. ein Dateiname mit ../) und das Manifest war optional.
+let pendingUpdate = null;    // { version, downloadUrl, sumsUrl, sigUrl, assetName }
+let downloadedUpdate = null; // { version, filePath, sha256, size }
+
 async function checkForUpdates(silent = false) {
   // 15-second hard timeout — raw https.get has no timeout and hangs indefinitely
   const controller = new AbortController();
@@ -1383,56 +1402,42 @@ async function checkForUpdates(silent = false) {
     if (!resp.ok) throw new Error(`GitHub API HTTP ${resp.status}`);
     const release = await resp.json();
 
-    const latestVersion = release.tag_name?.replace('v', '') || '';
+    const latestVersion = String(release.tag_name || '').replace(/^v/, '');
+    const assets = Array.isArray(release.assets) ? release.assets : [];
     const matcher = getPlatformAssetMatcher();
-    const platformAsset = matcher
-      ? (release.assets || []).find(a => {
-          const name = (a.name || '').toLowerCase();
-          return name.endsWith(matcher.ext) &&
-            name.includes(matcher.archSuffix.toLowerCase()) &&
+    const platformAsset = matcher && updateVerify.isValidVersion(latestVersion)
+      ? assets.find(a => {
+          const name = String(a.name || '');
+          const lower = name.toLowerCase();
+          return lower.endsWith(matcher.ext) &&
+            lower.includes(matcher.archSuffix.toLowerCase()) &&
+            updateVerify.isValidUpdateAssetName(name, latestVersion) &&
             a.browser_download_url;
         })
       : null;
-    const hasUpdate = compareVersions(latestVersion, APP_VERSION) > 0 && !!platformAsset;
-    const downloadUrl = platformAsset?.browser_download_url || null;
-    // Security v6.2.0: SHA256SUMS-Manifest aus dem Release fürs Update-Verify
-    const sumsAsset = (release.assets || []).find(a => a.name === 'SHA256SUMS.txt');
-    const sumsUrl = sumsAsset?.browser_download_url || null;
-    const expectedFilename = platformAsset?.name || null;
+    const hasUpdate = !!platformAsset && compareVersions(latestVersion, APP_VERSION) > 0;
+    const assetUrl = (name) => assets.find(a => a.name === name)?.browser_download_url || null;
+    pendingUpdate = hasUpdate ? {
+      version: latestVersion,
+      downloadUrl: platformAsset.browser_download_url,
+      sumsUrl: assetUrl('SHA256SUMS.txt'),
+      sigUrl: assetUrl('SHA256SUMS.txt.sig'),
+      assetName: platformAsset.name
+    } : null;
+    const downloadUrl = pendingUpdate?.downloadUrl || null;
+    const signed = !!(pendingUpdate?.sumsUrl && pendingUpdate?.sigUrl);
     const releaseUrl = release.html_url || null;
     const assetKind = matcher?.kind || null;
 
     if (hasUpdate && !silent && mainWindow) {
-      mainWindow.webContents.send('update:available', { version: latestVersion, notes: release.body || '', downloadUrl, sumsUrl, expectedFilename, releaseUrl, assetKind });
+      mainWindow.webContents.send('update:available', { version: latestVersion, notes: release.body || '', downloadUrl, releaseUrl, assetKind, signed });
     }
 
-    return { success: true, currentVersion: APP_VERSION, latestVersion, hasUpdate, releaseNotes: release.body || '', downloadUrl, sumsUrl, expectedFilename, releaseUrl, assetKind, publishedAt: release.published_at };
+    return { success: true, currentVersion: APP_VERSION, latestVersion, hasUpdate, releaseNotes: release.body || '', downloadUrl, releaseUrl, assetKind, signed, publishedAt: release.published_at };
   } catch (e) {
     clearTimeout(timer);
     const msg = e.name === 'AbortError' ? 'Timeout — GitHub API nicht erreichbar (>15s)' : e.message;
     return { success: false, error: msg, currentVersion: APP_VERSION };
-  }
-}
-
-
-// Security v6.2.0: SHA-256-Manifest des Releases laden und expected hash für eine Datei extrahieren.
-// Format SHA256SUMS.txt (eine Zeile pro Datei):  <hex64>  <filename>
-async function fetchExpectedSha256(sumsUrl, expectedFilename) {
-  if (!sumsUrl || !expectedFilename) return null;
-  try {
-    const resp = await fetch(sumsUrl, {
-      headers: { 'User-Agent': 'CoreMail-Desktop' }
-    });
-    if (!resp.ok) return null;
-    const text = await resp.text();
-    for (const line of text.split(/\r?\n/)) {
-      const m = line.match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
-      if (m && path.basename(m[2].trim()) === expectedFilename) return m[1].toLowerCase();
-    }
-    return null;
-  } catch (e) {
-    console.warn('[Update] SHA256SUMS-Fetch fehlgeschlagen:', e.message);
-    return null;
   }
 }
 
@@ -1446,106 +1451,129 @@ async function computeFileSha256(filePath) {
   });
 }
 
-// Security v6.9.2: Update-Downloads dürfen NUR von den offiziellen GitHub-
-// Release-Assets kommen. Vorher hätte ein kompromittierter Renderer eine
-// beliebige URL + passendes SHA256-Manifest liefern und so eine fremde Binary
-// herunterladen und ausführen lassen können (Manifest war selbst vom Angreifer).
-
-async function downloadUpdate(downloadUrl, sumsUrl = null, expectedFilename = null) {
-  if (!isTrustedUpdateUrl(downloadUrl) || (sumsUrl && !isTrustedUpdateUrl(sumsUrl))) {
-    return { success: false, error: 'Update-URL nicht vertrauenswürdig (nur offizielle GitHub-Releases erlaubt)' };
+// Lädt eine Release-Datei. Start nur beim offiziellen Repo (passende Version),
+// jede Weiterleitung wird einzeln geprüft (nur GitHubs Asset-CDN).
+async function fetchReleaseAsset(url, version, signal) {
+  if (!updateVerify.isOfficialReleaseUrl(url, version)) {
+    throw new Error('Update-URL nicht vertrauenswürdig (nur offizielle GitHub-Releases erlaubt)');
   }
+  let current = url;
+  for (let hop = 0; hop < 6; hop++) {
+    const resp = await fetch(current, {
+      headers: { 'User-Agent': 'CoreMail-Desktop', 'Accept': 'application/octet-stream' },
+      redirect: 'manual',
+      signal
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get('location');
+      try { await resp.body?.cancel(); } catch (_) {}
+      const next = location ? new URL(location, current).toString() : null;
+      if (!next || !updateVerify.isAllowedRedirectUrl(next)) {
+        throw new Error('Update-Download wurde auf eine unerwartete Adresse umgeleitet');
+      }
+      current = next;
+      continue;
+    }
+    if (!resp.ok) throw new Error(`HTTP-Fehler: ${resp.status}`);
+    return resp;
+  }
+  throw new Error('Zu viele Weiterleitungen beim Update-Download');
+}
+
+async function fetchReleaseText(url, version, signal) {
+  const resp = await fetchReleaseAsset(url, version, signal);
+  if (parseInt(resp.headers.get('content-length') || '0', 10) > 256 * 1024) {
+    throw new Error('Release-Manifest ist unerwartet gross');
+  }
+  const text = await resp.text();
+  if (text.length > 256 * 1024) throw new Error('Release-Manifest ist unerwartet gross');
+  return text;
+}
+
+// Signiertes Manifest laden, Signatur prüfen und den erwarteten Hash liefern.
+// Ohne gültige Signatur gibt es kein Update — auch kein «ungeprüft akzeptiert».
+async function fetchSignedAssetHash(info, signal) {
+  if (!info.sumsUrl || !info.sigUrl) {
+    throw new Error('Dieses Release ist nicht signiert — bitte manuell von GitHub herunterladen.');
+  }
+  const [sumsText, signature] = await Promise.all([
+    fetchReleaseText(info.sumsUrl, info.version, signal),
+    fetchReleaseText(info.sigUrl, info.version, signal)
+  ]);
+  if (!updateVerify.verifyManifestSignature(info.version, sumsText, signature)) {
+    throw new Error('Sicherheitsprüfung fehlgeschlagen — die Signatur des Release-Manifests ist ungültig.');
+  }
+  const expected = updateVerify.findManifestHash(sumsText, info.assetName);
+  if (!expected) {
+    throw new Error('Sicherheitsprüfung fehlgeschlagen — die Update-Datei fehlt im signierten Manifest.');
+  }
+  return expected;
+}
+
+async function downloadUpdate() {
+  const info = pendingUpdate;
+  if (!info) {
+    return { success: false, error: 'Kein Update verfügbar — bitte zuerst nach Updates suchen' };
+  }
+  downloadedUpdate = null;
   const downloadDir = app.getPath('downloads');
-  // v6.5.0: Dateiname richtet sich nach der erwarteten Asset-Endung —
-  // damit Mac-Finder die .dmg mountet und Windows-Explorer die .exe als Installer erkennt.
-  const matcher = getPlatformAssetMatcher();
-  const ext = matcher?.ext || '.AppImage';
-  const filename = expectedFilename || `CoreMail-Desktop-update${ext}`;
-  const filePath = path.join(downloadDir, filename);
+  // assetName ist gegen ^CoreMail[-.]Desktop-<version>-<arch>.(AppImage|dmg|exe)$ geprüft
+  const filePath = path.join(downloadDir, info.assetName);
+  const partPath = `${filePath}.part`;
 
-  // Remove existing partial download
-  try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (e) {}
-
-  // 10-minute hard timeout for the whole download (node-fetch follows redirects automatically)
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10 * 60 * 1000);
 
-  let fileStream;
   try {
-    const resp = await fetch(downloadUrl, {
-      headers: { 'User-Agent': 'CoreMail-Desktop', 'Accept': 'application/octet-stream' },
-      signal: controller.signal
-      // node-fetch v2 follows redirects automatically (default: redirect='follow')
-    });
-
-    if (!resp.ok) throw new Error(`HTTP-Fehler: ${resp.status}`);
+    // Signatur zuerst — erst danach wird die grosse Datei überhaupt geladen
+    const expected = await fetchSignedAssetHash(info, controller.signal);
+    const resp = await fetchReleaseAsset(info.downloadUrl, info.version, controller.signal);
 
     const totalSize = parseInt(resp.headers.get('content-length') || '0', 10);
     const hasValidSize = totalSize > 0;
     let downloadedSize = 0;
+    const hash = crypto.createHash('sha256');
 
-    fileStream = fs.createWriteStream(filePath);
-
-    // Stream body to file with progress reporting
-    await new Promise((resolve, reject) => {
-      resp.body.on('data', (chunk) => {
-        downloadedSize += chunk.length;
-        const progress = hasValidSize
-          ? Math.round((downloadedSize / totalSize) * 100)
-          : Math.min(99, Math.round(downloadedSize / (1024 * 1024)));
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('update:progress', {
-            progress, downloaded: downloadedSize,
-            total: hasValidSize ? totalSize : downloadedSize, hasValidSize
-          });
+    try { fs.unlinkSync(partPath); } catch (_) {}
+    await streamPipeline(
+      Readable.fromWeb(resp.body),
+      async function* (source) {
+        for await (const chunk of source) {
+          downloadedSize += chunk.length;
+          hash.update(chunk);
+          const progress = hasValidSize
+            ? Math.round((downloadedSize / totalSize) * 100)
+            : Math.min(99, Math.round(downloadedSize / (1024 * 1024)));
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('update:progress', {
+              progress, downloaded: downloadedSize,
+              total: hasValidSize ? totalSize : downloadedSize, hasValidSize
+            });
+          }
+          yield chunk;
         }
-      });
-      resp.body.on('error', reject);
-      fileStream.on('error', reject);
-      fileStream.on('finish', resolve);
-      resp.body.pipe(fileStream);
-    });
-
+      },
+      fs.createWriteStream(partPath, { flags: 'wx', mode: 0o600 })
+    );
     clearTimeout(timer);
 
-    const stats = fs.statSync(filePath);
-    if (stats.size < 1024 * 1024) { // AppImage must be at least 1 MB
-      fs.unlinkSync(filePath);
+    if (downloadedSize < 1024 * 1024) {
       throw new Error('Download unvollständig — Datei zu klein');
     }
-
-    fs.chmodSync(filePath, 0o755);
-    console.log('[Update] Download abgeschlossen:', filePath, 'Grösse:', stats.size);
-
-    // Security v6.2.0: SHA-256-Verifikation gegen SHA256SUMS-Manifest aus dem Release.
-    // Wenn das Manifest fehlt (alte Releases), wird die Datei zwar akzeptiert,
-    // aber ein deutlicher Warn-Log ausgegeben. Aktuelle Releases (v6.2.0+)
-    // haben das Manifest verpflichtend.
-    let verified = null;
-    if (sumsUrl && expectedFilename) {
-      const expected = await fetchExpectedSha256(sumsUrl, expectedFilename);
-      if (expected) {
-        const actual = (await computeFileSha256(filePath)).toLowerCase();
-        if (actual !== expected) {
-          fs.unlinkSync(filePath);
-          console.error('[Update] SHA-256-Mismatch! erwartet:', expected, 'gemessen:', actual);
-          throw new Error('Sicherheitsprüfung fehlgeschlagen — Hash der heruntergeladenen Datei stimmt nicht mit dem Release-Manifest überein.');
-        }
-        verified = { sha256: actual };
-        console.log('[Update] SHA-256 verifiziert:', actual);
-      } else {
-        console.warn('[Update] SHA256SUMS-Manifest nicht im Release gefunden — ungeprüft akzeptiert.');
-      }
-    } else {
-      console.warn('[Update] Kein Manifest-URL übergeben — Hash-Verifikation übersprungen (Legacy-Pfad).');
+    const actual = hash.digest('hex');
+    if (actual !== expected) {
+      console.error('[Update] SHA-256-Mismatch! erwartet:', expected, 'gemessen:', actual);
+      throw new Error('Sicherheitsprüfung fehlgeschlagen — Hash der heruntergeladenen Datei stimmt nicht mit dem signierten Release-Manifest überein.');
     }
 
-    return { success: true, filePath, size: stats.size, verified };
-
+    fs.renameSync(partPath, filePath);
+    fs.chmodSync(filePath, process.platform === 'linux' ? 0o755 : 0o644);
+    downloadedUpdate = { version: info.version, filePath, sha256: actual, size: downloadedSize };
+    console.log('[Update] Download signiert und verifiziert:', filePath, 'SHA-256:', actual);
+    return { success: true, filePath, size: downloadedSize, verified: { sha256: actual, signed: true } };
   } catch (e) {
     clearTimeout(timer);
-    try { fileStream?.close?.(); } catch {}
-    try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch {}
+    try { fs.unlinkSync(partPath); } catch (_) {}
     const msg = e.name === 'AbortError' ? 'Download-Timeout (10 Minuten überschritten)' : e.message;
     console.error('[Update] Download-Fehler:', msg);
     return { success: false, error: msg };
@@ -1709,38 +1737,36 @@ ipcMain.handle('update:check', async () => {
   return await checkForUpdates(false);
 });
 
-ipcMain.handle('update:download', async (event, downloadUrlOrParams) => {
+// v9.0: Argumente des Renderers werden ignoriert — es wird genau das Update
+// geladen, das checkForUpdates() selbst bei GitHub gefunden hat.
+ipcMain.handle('update:download', async () => {
   try {
-    // Backward-compat: kann String (legacy) oder Object {downloadUrl, sumsUrl, expectedFilename} sein
-    if (typeof downloadUrlOrParams === 'string') {
-      return await downloadUpdate(downloadUrlOrParams);
-    }
-    const { downloadUrl, sumsUrl, expectedFilename } = downloadUrlOrParams || {};
-    return await downloadUpdate(downloadUrl, sumsUrl, expectedFilename);
+    if (!pendingUpdate) await checkForUpdates(true);
+    return await downloadUpdate();
   } catch (error) {
     return { success: false, error: error.message };
   }
 });
 
-ipcMain.handle('update:install', async (event, filePath) => {
+ipcMain.handle('update:install', async () => {
   try {
-    // v6.9.6: Nur Dateien aus dem Download-Verzeichnis dürfen installiert
-    // werden — der Kanal akzeptierte beliebige Pfade. Ein kompromittierter
-    // Renderer hätte damit jede Datei als "Update" starten/ersetzen können
-    // (persistente Codeausführung). downloadUpdate() legt Updates immer in
-    // app.getPath('downloads') ab, Legitimes ist also nicht betroffen.
-    if (typeof filePath !== 'string' || !isPathInside(filePath, app.getPath('downloads'))) {
-      return { success: false, error: 'Update-Datei liegt ausserhalb des Download-Verzeichnisses' };
+    // v9.0: Installiert wird nur die Datei, die downloadUpdate() signiert und
+    // verifiziert abgelegt hat — und nur, wenn sie seither unverändert ist.
+    // Vorher konnte der Renderer jede Datei im Download-Ordner als «Update»
+    // starten lassen.
+    const update = downloadedUpdate;
+    if (!update) {
+      return { success: false, error: 'Kein geprüftes Update vorhanden — bitte erneut herunterladen' };
     }
-
-    // Verify file exists
+    const filePath = update.filePath;
     if (!fs.existsSync(filePath)) {
+      downloadedUpdate = null;
       return { success: false, error: 'Update-Datei nicht gefunden' };
     }
-
-    const stats = fs.statSync(filePath);
-    if (stats.size < 1024 * 1024) {
-      return { success: false, error: `Update-Datei zu klein (${stats.size} Bytes) — Download unvollständig` };
+    if ((await computeFileSha256(filePath)) !== update.sha256) {
+      downloadedUpdate = null;
+      try { fs.unlinkSync(filePath); } catch (_) {}
+      return { success: false, error: 'Update-Datei wurde nach dem Download verändert — bitte erneut herunterladen' };
     }
 
     // v6.5.0: Mac/Windows übergeben die Installation an das OS — Replace eines
@@ -1807,6 +1833,9 @@ ipcMain.handle('update:install', async (event, filePath) => {
     const tmpTarget = installTarget + '.new';
     try {
       fs.copyFileSync(filePath, tmpTarget);
+      if ((await computeFileSha256(tmpTarget)) !== update.sha256) {
+        throw new Error('Kopie stimmt nicht mit dem geprüften Update überein');
+      }
       fs.chmodSync(tmpTarget, 0o755);
       if (fs.existsSync(installTarget)) fs.unlinkSync(installTarget); // unlink frees the inode; running process keeps its fd
       fs.renameSync(tmpTarget, installTarget);
@@ -1863,30 +1892,6 @@ ipcMain.handle('update:install', async (event, filePath) => {
     return { success: true, restartRequired: true };
   } catch (error) {
     console.error('Update install error:', error);
-    return { success: false, error: error.message };
-  }
-});
-
-// v1.16.0: Get SHA256 hash of a file
-ipcMain.handle('update:verifyFile', async (event, filePath) => {
-  try {
-    if (!fs.existsSync(filePath)) {
-      return { success: false, error: 'Datei nicht gefunden' };
-    }
-    
-    const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
-    
-    return new Promise((resolve) => {
-      stream.on('data', data => hash.update(data));
-      stream.on('end', () => {
-        resolve({ success: true, sha256: hash.digest('hex') });
-      });
-      stream.on('error', (err) => {
-        resolve({ success: false, error: err.message });
-      });
-    });
-  } catch (error) {
     return { success: false, error: error.message };
   }
 });
@@ -2053,11 +2058,6 @@ ipcMain.handle('search:clearIndex', async () => {
 // Main-Prozess einen POST an interne Hosts (127.0.0.1, 169.254.169.254,
 // LAN, Cloud-Metadaten) absetzen lassen.
 
-// v9.0: Verbindungen nur zu öffentlichen Adressen — geprüft beim
-// Verbindungsaufbau (DNS-Namen, die auf 127.0.0.1/LAN zeigen, und DNS-Rebinding
-// griffen vorher durch, weil nur der Hostname als Text geprüft wurde).
-const publicOnlyHttpsAgent = new https.Agent({ lookup: security.safeLookup });
-
 ipcMain.handle('mail:unsubscribe', async (event, payload) => {
   const { listUnsubscribe, accountId } = payload || {};
   if (!listUnsubscribe || typeof listUnsubscribe !== 'object') return { success: false, error: 'Keine Unsubscribe-Information' };
@@ -2069,14 +2069,8 @@ ipcMain.handle('mail:unsubscribe', async (event, payload) => {
   // Redirects (ein 307 hätte den POST an ein internes Ziel umgeleitet)
   if (http && oneClick && isSafePublicHttpsUrl(http)) {
     try {
-      const resp = await fetch(http, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'CoreMail-Desktop' },
-        body: 'List-Unsubscribe=One-Click',
-        redirect: 'manual',
-        agent: publicOnlyHttpsAgent,
-        timeout: 15000
-      });
+      // v9.0: nur öffentliche Adressen (geprüft beim Verbindungsaufbau), keine Redirects
+      const resp = await security.postOneClickUnsubscribe(http);
       if (resp.ok) {
         return { success: true, method: 'http-post', message: 'Erfolgreich abgemeldet' };
       }
@@ -4738,8 +4732,8 @@ ipcMain.handle('translation:translate', async (event, { text, targetLang }) => {
       return { success: false, error: 'Unbekannter Übersetzungsdienst' };
     }
   } catch (e) {
-    console.error('[Translation] error:', e.message);
-    return { success: false, error: e.message };
+    console.error('[Translation] error:', networkErrorMessage(e));
+    return { success: false, error: networkErrorMessage(e) };
   }
 });
 
@@ -5554,7 +5548,7 @@ async function aiComplete({ system = '', user = '', maxTokens = 1500, temperatur
       clearTimeout(timer);
       const msg = e.name === 'AbortError'
         ? 'Ollama-Timeout (60s) — Server erreichbar?'
-        : (e.message?.includes('ECONNREFUSED') ? `Ollama nicht erreichbar unter ${settings.ollamaEndpoint} — läuft 'ollama serve'?` : e.message);
+        : (networkErrorMessage(e).includes('ECONNREFUSED') ? `Ollama nicht erreichbar unter ${settings.ollamaEndpoint} — läuft 'ollama serve'?` : networkErrorMessage(e));
       throw new Error(msg);
     }
   }
@@ -5588,7 +5582,7 @@ async function aiComplete({ system = '', user = '', maxTokens = 1500, temperatur
       } catch (e) {
         clearTimeout(timer);
         if (e.name === 'AbortError') throw new Error('Anthropic-Timeout (60s)');
-        throw e;
+        throw new Error(networkErrorMessage(e));
       }
     };
 
@@ -5681,7 +5675,7 @@ ipcMain.handle('ai:listOllamaModels', async (event, endpoint) => {
     const data = await resp.json();
     return { success: true, models: (data?.models || []).map(m => m.name) };
   } catch (e) {
-    return { success: false, error: e.name === 'AbortError' ? 'Timeout — läuft Ollama?' : e.message };
+    return { success: false, error: e.name === 'AbortError' ? 'Timeout — läuft Ollama?' : networkErrorMessage(e) };
   }
 });
 

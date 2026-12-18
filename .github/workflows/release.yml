@@ -5,8 +5,9 @@ on:
     tags:
       - 'v*'
 
+# v9.0: nur der Release-Job darf schreiben; Actions sind auf Commit-SHAs gepinnt
 permissions:
-  contents: write
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -16,8 +17,8 @@ jobs:
   build-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -28,7 +29,7 @@ jobs:
           sudo apt-get install -y libarchive-tools squashfs-tools fakeroot rpm dpkg
 
       - name: Install npm dependencies
-        run: npm install --prefer-offline
+        run: npm ci
 
       # v7.0: Test-Gate — sicherheitskritische pure Functions (lib/pure.js)
       - name: Run tests
@@ -48,7 +49,7 @@ jobs:
         run: ls -la dist/
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-linux
           path: |
@@ -61,14 +62,14 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install npm dependencies
-        run: npm install --prefer-offline
+        run: npm ci
 
       - name: Build React
         run: npm run react-build
@@ -81,7 +82,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-windows
           path: dist/*.exe
@@ -91,14 +92,14 @@ jobs:
   build-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install npm dependencies
-        run: npm install --prefer-offline
+        run: npm ci
 
       - name: Build React
         run: npm run react-build
@@ -116,7 +117,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
       - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-macos
           path: dist/*.dmg
@@ -126,11 +127,13 @@ jobs:
   release:
     needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
 
@@ -140,22 +143,31 @@ jobs:
           find artifacts -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' \) -exec mv {} dist/ \;
           ls -la dist/
 
-      - name: Generate SHA256SUMS manifest
-        working-directory: dist
-        run: |
-          sha256sum *.AppImage *.deb *.rpm *.exe *.dmg 2>/dev/null > SHA256SUMS.txt || true
-          # Filter Zeilen ohne match heraus
-          grep -v "No such" SHA256SUMS.txt > SHA256SUMS.txt.tmp || true
-          mv SHA256SUMS.txt.tmp SHA256SUMS.txt 2>/dev/null || true
-          echo "Manifest:"
-          cat SHA256SUMS.txt
-
       - name: Get version from tag
         id: version
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
 
+      # v9.0: Manifest ohne «|| true» — fehlt eine Plattform, bricht der Release ab
+      - name: Generate SHA256SUMS manifest
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          for pattern in '*.AppImage' '*.deb' '*.rpm' '*.exe' '*.dmg'; do
+            compgen -G "$pattern" > /dev/null || { echo "Fehlt: $pattern"; exit 1; }
+          done
+          sha256sum *.AppImage *.deb *.rpm *.exe *.dmg > SHA256SUMS.txt
+          echo "Manifest:"
+          cat SHA256SUMS.txt
+
+      # v9.0: Ed25519-Signatur über Version + Manifest. Die App installiert nur
+      # Updates mit gültiger Signatur (öffentlicher Schlüssel in lib/updateVerify.js).
+      - name: Sign SHA256SUMS manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: node scripts/sign-update-manifest.js "${{ steps.version.outputs.VERSION }}" dist/SHA256SUMS.txt
+
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: CoreMail Desktop v${{ steps.version.outputs.VERSION }}
           body: |
@@ -183,7 +195,8 @@ jobs:
             ```bash
             sha256sum -c SHA256SUMS.txt --ignore-missing
             ```
-            Die In-App-Update-Funktion verifiziert ab v6.2.0 automatisch.
+            `SHA256SUMS.txt.sig` ist die Ed25519-Signatur des Manifests. Die In-App-Update-Funktion
+            installiert ab v9.0.0 nur signierte Releases mit passendem Hash.
 
             ### macOS / Windows ohne Code-Signing
             Diese Builds sind aktuell **unsigniert**. Beim ersten Start erscheint
@@ -198,6 +211,7 @@ jobs:
             dist/*.exe
             dist/*.dmg
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
           draft: false
           prerelease: false
         env:

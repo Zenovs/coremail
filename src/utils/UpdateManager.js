@@ -273,8 +273,8 @@ class UpdateManagerClass {
    * Lädt das Update herunter
    */
   async downloadUpdate() {
-    if (!this.updateInfo?.downloadUrl) {
-      this.error = 'Keine Download-URL verfügbar';
+    if (!this.updateInfo?.hasUpdate) {
+      this.error = 'Kein Update verfügbar';
       this.status = UpdateStatus.ERROR;
       this.notify();
       return;
@@ -295,12 +295,9 @@ class UpdateManagerClass {
     }
 
     try {
-      // Security v6.2.0: SHA256SUMS-Manifest mitschicken für Hash-Verifikation
-      const result = await window.electronAPI.downloadUpdate({
-        downloadUrl: this.updateInfo.downloadUrl,
-        sumsUrl: this.updateInfo.sumsUrl,
-        expectedFilename: this.updateInfo.expectedFilename
-      });
+      // v9.0: Der Main-Prozess lädt das selbst gefundene Release und prüft
+      // Signatur + SHA-256; der Renderer übergibt keine URLs mehr.
+      const result = await window.electronAPI.downloadUpdate();
 
       // Clean up progress listener after download
       window.electronAPI?.removeUpdateListeners?.();
@@ -346,7 +343,7 @@ class UpdateManagerClass {
     ).catch?.(() => {});
 
     try {
-      const result = await window.electronAPI.installUpdate(this.downloadedPath);
+      const result = await window.electronAPI.installUpdate();
       
       if (!result.success) {
         this.status = UpdateStatus.ERROR;

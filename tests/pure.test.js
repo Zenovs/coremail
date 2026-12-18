@@ -2,7 +2,7 @@
 // Läuft mit dem eingebauten Node-Test-Runner: `npm test`
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { compareVersions, isTrustedUpdateUrl, isSafePublicHttpsUrl, matchCondition, matchRule } = require('../lib/pure');
+const { compareVersions, isSafePublicHttpsUrl, matchCondition, matchRule } = require('../lib/pure');
 
 // ── compareVersions (Update-Pipeline) ────────────────────────────────────────
 test('compareVersions: Grundfälle', () => {
@@ -17,21 +17,7 @@ test('compareVersions: unterschiedliche Längen und zweistellige Teile', () => {
   assert.equal(compareVersions('10.0.0', '9.9.9'), 1);
 });
 
-// ── isTrustedUpdateUrl (Update-Sicherheit) ───────────────────────────────────
-test('isTrustedUpdateUrl: akzeptiert nur offizielle Release-Quellen', () => {
-  assert.equal(isTrustedUpdateUrl('https://github.com/Zenovs/coremail/releases/download/v7.0.0/x.AppImage'), true);
-  assert.equal(isTrustedUpdateUrl('https://objects.githubusercontent.com/foo'), true);
-  assert.equal(isTrustedUpdateUrl('https://release-assets.githubusercontent.com/foo'), true);
-});
-
-test('isTrustedUpdateUrl: lehnt fremde Repos, Hosts und Protokolle ab', () => {
-  assert.equal(isTrustedUpdateUrl('https://github.com/attacker/repo/releases/x.AppImage'), false);
-  assert.equal(isTrustedUpdateUrl('http://github.com/Zenovs/coremail/releases/x'), false);
-  assert.equal(isTrustedUpdateUrl('https://evil.com/Zenovs/coremail/'), false);
-  assert.equal(isTrustedUpdateUrl('https://github.com.evil.com/Zenovs/coremail/'), false);
-  assert.equal(isTrustedUpdateUrl('not a url'), false);
-  assert.equal(isTrustedUpdateUrl(null), false);
-});
+// URL-/Signaturprüfung der Updates: tests/updateVerify.test.js
 
 // ── isSafePublicHttpsUrl (SSRF-Schutz) ───────────────────────────────────────
 test('isSafePublicHttpsUrl: öffentliche https-Hosts sind erlaubt', () => {

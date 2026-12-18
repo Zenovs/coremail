@@ -14,10 +14,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   
   // Updates (v1.16.0 - Auto-Update)
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
-  downloadUpdate: (url) => ipcRenderer.invoke('update:download', url),
-  installUpdate: (filePath) => ipcRenderer.invoke('update:install', filePath),
+  // v9.0: URL/Pfad bestimmt der Main-Prozess selbst (signiertes Release)
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
   openDownloads: () => ipcRenderer.invoke('update:openDownloads'),
-  verifyUpdateFile: (filePath) => ipcRenderer.invoke('update:verifyFile', filePath),
   getBackups: () => ipcRenderer.invoke('update:getBackups'),
   restoreBackup: (backupPath) => ipcRenderer.invoke('update:restoreBackup', backupPath),
   onUpdateAvailable: (callback) => ipcRenderer.on('update:available', (event, data) => callback(data)),
