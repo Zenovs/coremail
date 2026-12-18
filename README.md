@@ -284,6 +284,20 @@ npm run dev      # Entwicklungsmodus
 npm run build    # Build für aktuelle Plattform
 ```
 
+### Projektaufbau
+
+| Ort | Inhalt |
+|---|---|
+| `main.js` | Start des Main-Prozesses: Store, Fenster, Schlüsselbund-Migration, Konten — und am Ende «Module verdrahten» |
+| `main/` | Main-Prozess-Module, je Bereich eines (IMAP, SMTP, Microsoft 365, Kalender, Regeln, Suche, Updates, KI, …). Jedes registriert seine IPC-Kanäle selbst und bekommt Gemeinsames über `init()` |
+| `lib/` | Bausteine ohne Electron-Abhängigkeit (Sicherheitsprüfungen, IMAP-Client, Update-Signatur, Schlüsselbund) — getestet in `tests/` |
+| `preload.js` | Die einzige Brücke zwischen Oberfläche und Main-Prozess |
+| `src/` | Oberfläche (React, gebaut mit Vite) |
+
+```bash
+npm test         # Unit- und Integrationstests (u.a. gegen einen IMAP-Testserver)
+```
+
 ### Plattform-spezifische Builds
 
 ```bash

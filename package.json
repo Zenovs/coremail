@@ -153,6 +153,7 @@
     "files": [
       "build/**/*",
       "main.js",
+      "main/**/*",
       "preload.js",
       "lib/**/*",
       "node_modules/**/*",
