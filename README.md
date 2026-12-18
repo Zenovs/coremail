@@ -26,7 +26,7 @@
     <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License">
   </a>
   <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-6366f1" alt="Platform">
-  <img src="https://img.shields.io/badge/Electron-28-47848f?logo=electron" alt="Electron">
+  <img src="https://img.shields.io/badge/Electron-45-47848f?logo=electron" alt="Electron">
   <img src="https://img.shields.io/badge/Built%20with-React%2018-61dafb?logo=react" alt="React">
 </p>
 
@@ -98,7 +98,7 @@ Alle Pakete im aktuellsten Release: [github.com/Zenovs/coremail/releases/latest]
 | 🪟 Windows | `.exe` (NSIS-Installer) | x64 |
 | 🍎 macOS | `.dmg` | x64 (Intel), arm64 (Apple Silicon) |
 
-> Jedes Release enthält zusätzlich `SHA256SUMS.txt` — die In-App-Update-Funktion verifiziert ab v6.2.0 automatisch.
+> Jedes Release enthält `SHA256SUMS.txt` und dessen Signatur `SHA256SUMS.txt.sig`. Die In-App-Update-Funktion prüft ab v9.0 beides und installiert nur, was signiert ist.
 
 ---
 
@@ -114,6 +114,8 @@ curl -sSL https://raw.githubusercontent.com/Zenovs/coremail/initial-code/install
 **Windows / macOS**: In-App-Update beim Start oder manuell unter **Einstellungen → Updates**.
 
 > Einstellungen, Konten und Daten bleiben beim Update erhalten.
+
+> **Linux, ab v9.0:** Beim ersten Start werden Passwörter und API-Schlüssel im Schlüsselbund des Systems versiegelt. Wer danach auf eine 8.x-Version zurückgeht, muss sie dort neu eingeben.
 
 ---
 
@@ -223,7 +225,7 @@ echo "CoreMail wurde komplett entfernt!"
 ### 🔄 Updates
 - Automatische Update-Prüfung beim Start
 - Ein-Klick-Update direkt im Client
-- **SHA-256-Hash-Verifikation** des heruntergeladenen Builds (gegen `SHA256SUMS.txt`)
+- **Signierte Updates** — installiert wird nur ein Build, dessen SHA-256-Hash im signierten Release-Manifest steht (Ed25519)
 - Backup vor jedem Update — Rollback möglich
 
 ---
@@ -249,13 +251,15 @@ echo "CoreMail wurde komplett entfernt!"
 | ✅ | Alle Daten bleiben **lokal** auf deinem Computer |
 | ✅ | **Keine Telemetrie**, kein Tracking, keine Analytics |
 | ✅ | Verbindet sich ausschliesslich mit deinen eigenen E-Mail-Servern |
-| ✅ | **Keine externen KI-/Cloud-Dienste** — alles offline |
-| ✅ | Kontodaten **AES-verschlüsselt** gespeichert (auf macOS/Linux mit OS-Keyring via `safeStorage`) |
-| ✅ | **Strict TLS-Validierung** für IMAP/SMTP — Self-Signed nur per Opt-in |
-| ✅ | **DOMPurify-Sanitisierung** für HTML-Mails — XSS-sicher |
+| ✅ | **Keine Cloud-Dienste ohne dein Zutun** — der KI-Assistent ist standardmässig aus und läuft wahlweise lokal (Ollama); Anthropic oder eine Übersetzung (DeepL/Google) werden nur angesprochen, wenn du sie selbst einrichtest |
+| ✅ | Kontodaten **verschlüsselt** gespeichert, Schlüssel im System-Schlüsselbund (`safeStorage`); unter Linux werden Passwörter und API-Schlüssel zusätzlich einzeln versiegelt |
+| ✅ | **Passwörter bleiben im Hintergrundprozess** — die Oberfläche sieht nur, dass eines gesetzt ist |
+| ✅ | **Verschlüsselung ist Pflicht** für IMAP und SMTP: TLS (993/465) oder STARTTLS — ohne wird kein Passwort gesendet (Ausnahme: lokale Bridges auf `localhost`). Zertifikate werden geprüft, Self-Signed nur per Opt-in |
+| ✅ | **DOMPurify-Sanitisierung** für HTML-Mails, auch in Antworten und Weiterleitungen |
 | ✅ | **Tracking-Pixel-Schutz** — externe Bilder default geblockt |
-| ✅ | **Content-Security-Policy** für den Renderer |
-| ✅ | **Update-Hash-Verifikation** mit SHA-256-Manifest |
+| ✅ | **Strikte Content-Security-Policy** — kein `eval`, kein eingeschleustes Skript, keine Abrufe aus der Oberfläche nach aussen |
+| ✅ | **Anhänge** werden nur im Download-Ordner gespeichert; ausführbare Dateien öffnen erst nach einer Warnung |
+| ✅ | **Signierte Updates** — Ed25519-Signatur über das SHA-256-Manifest jedes Releases |
 | ✅ | Open Source — vollständig einsehbarer Code |
 
 ---
@@ -270,7 +274,7 @@ echo "CoreMail wurde komplett entfernt!"
 | **Speicher** | ~200 MB Disk · 512 MB RAM |
 | **CPU** | Beliebig — auch Raspberry Pi 4/5 |
 
-> Da CoreMail Desktop keine KI-Komponenten enthält, läuft die App auch auf sehr ressourcenarmen Geräten flüssig.
+> Der KI-Assistent ist optional und standardmässig aus — ohne ihn läuft die App auch auf sehr ressourcenarmen Geräten flüssig.
 
 ---
 
@@ -291,12 +295,16 @@ npm run build    # Build für aktuelle Plattform
 | `main.js` | Start des Main-Prozesses: Store, Fenster, Schlüsselbund-Migration, Konten — und am Ende «Module verdrahten» |
 | `main/` | Main-Prozess-Module, je Bereich eines (IMAP, SMTP, Microsoft 365, Kalender, Regeln, Suche, Updates, KI, …). Jedes registriert seine IPC-Kanäle selbst und bekommt Gemeinsames über `init()` |
 | `lib/` | Bausteine ohne Electron-Abhängigkeit (Sicherheitsprüfungen, IMAP-Client, Update-Signatur, Schlüsselbund) — getestet in `tests/` |
-| `preload.js` | Die einzige Brücke zwischen Oberfläche und Main-Prozess |
+| `preload.js` | Die einzige Brücke zwischen Oberfläche und Main-Prozess; ihr Vertrag steht in `types/ipc.d.ts` |
 | `src/` | Oberfläche (React, gebaut mit Vite) |
 
 ```bash
-npm test         # Unit- und Integrationstests (u.a. gegen einen IMAP-Testserver)
+npm test             # Unit- und Integrationstests (u.a. gegen einen IMAP-Testserver)
+npm run typecheck    # Typprüfung Main-Prozess und IPC-Vertrag (TypeScript, ohne Build-Schritt)
+npm run react-build && npm run test:e2e   # echte App unsichtbar gegen lokale Test-Server
 ```
+
+Die GitHub-Actions-Pipeline (`.github/workflows/ci.yml`) führt alle drei bei jedem Push und Pull Request aus.
 
 ### Plattform-spezifische Builds
 
