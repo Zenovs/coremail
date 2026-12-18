@@ -32,6 +32,13 @@ Beim Öffnen der `.dmg` und Start der App erscheint **„CoreMail Desktop kann n
 xattr -d com.apple.quarantine "/Applications/CoreMail Desktop.app"
 ```
 
+### Mitteilungen bei neuen Mails (ab v9.0)
+Seit Electron 42 nutzt macOS für Mitteilungen die `UNNotification`-API, und die
+zeigt Mitteilungen **nur für code-signierte Apps** an. Bei den unsignierten
+Builds erscheinen darum keine Banner für neue Mails; die Ungelesen-Zahl im Dock
+und in der App funktioniert weiterhin. CoreMail vermerkt das einmal im Logbuch.
+Abhilfe schafft ein signierter Build (siehe unten).
+
 ---
 
 ## 🐧 Linux

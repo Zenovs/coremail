@@ -1649,17 +1649,31 @@ function showNotification(title, body, onClick = null) {
   if (onClick) {
     notification.on('click', onClick);
   }
+  // v9.0 (Electron ≥42): macOS zeigt Mitteilungen nur noch für code-signierte
+  // Apps (UNNotification). Bei unsignierten Builds einmal erklären statt still
+  // zu scheitern — die Ungelesen-Zahl im Dock funktioniert weiterhin.
+  notification.on('failed', (_event, error) => {
+    if (notificationFailureLogged) return;
+    notificationFailureLogged = true;
+    console.warn('[Notification] Anzeige fehlgeschlagen:', error);
+    addLogEntry('app_start', 'Systemmitteilungen nicht verfügbar',
+      process.platform === 'darwin'
+        ? 'macOS zeigt Mitteilungen nur für signierte Apps an (siehe docs/UNSIGNED-BUILDS.md). Die Ungelesen-Zahl im Dock funktioniert weiterhin.'
+        : String(error || ''));
+  });
 
   notification.show();
   return notification;
 }
+let notificationFailureLogged = false;
 
 function updateBadgeCount(count) {
   try {
     if (process.platform === 'darwin') {
       app.dock?.setBadge(count > 0 ? String(count) : '');
     } else if (process.platform === 'linux') {
-      // Linux uses Unity/GNOME launcher API
+      // Seit Electron 44 unter Linux wirkungslos (Unity-API entfernt) —
+      // die Ungelesen-Zahl steht zusätzlich im Fenstertitel
       if (app.setBadgeCount) {
         app.setBadgeCount(count);
       }

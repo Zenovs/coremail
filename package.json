@@ -148,9 +148,7 @@
       "artifactName": "CoreMail-Desktop-${version}-${arch}.rpm"
     },
     "asarUnpack": [
-      "node_modules/better-sqlite3/**/*",
-      "node_modules/bindings/**/*",
-      "node_modules/file-uri-to-path/**/*"
+      "node_modules/better-sqlite3/**/*"
     ],
     "files": [
       "build/**/*",
@@ -159,7 +157,10 @@
       "lib/**/*",
       "node_modules/**/*",
       "!node_modules/*/{CHANGELOG.md,README.md,readme.md,readme,test,__tests__,tests,powered-test,example,examples}",
-      "!node_modules/.bin"
+      "!node_modules/.bin",
+      "!node_modules/better-sqlite3/deps/**",
+      "!node_modules/better-sqlite3/src/**",
+      "!node_modules/better-sqlite3/prebuilds/linuxmusl-*"
     ],
     "extraResources": [
       {
@@ -187,7 +188,7 @@
   "homepage": "./",
   "dependencies": {
     "@azure/msal-node": "^3.8.9",
-    "better-sqlite3": "^12.11.1",
+    "better-sqlite3": "^13.2.0",
     "electron-store": "^8.1.0",
     "imap-simple": "^5.1.0",
     "mailparser": "^3.10.0",
@@ -198,7 +199,7 @@
     "autoprefixer": "^10.4.17",
     "concurrently": "^8.2.2",
     "dompurify": "^3.5.1",
-    "electron": "^41.10.7",
+    "electron": "^45.8.2",
     "electron-builder": "^26.15.3",
     "postcss": "^8.4.35",
     "react": "^18.2.0",
