@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const url = require('url');
 const { execSync, spawn, execFile } = require('child_process');
 const Store = require('electron-store');
-const imapSimple = require('imap-simple');
+const imapClient = require('./lib/imapClient');
 const { simpleParser } = require('mailparser');
 const nodemailer = require('nodemailer');
 // v9.0: eingebautes fetch (Node/undici) statt node-fetch
@@ -1088,164 +1088,50 @@ function extractListUnsubscribe(parsedMail) {
 }
 
 
-// v2.0.0: IMAP-Konfiguration für ein Konto erstellen
-// v9.0: Transportverschlüsselung nach security.imapTransportSecurity — ohne
-// TLS nur noch STARTTLS (Klartext nur zu localhost).
-function nodeImapTransport({ host, port, tls, allowInsecureTLS }) {
-  const sec = security.imapTransportSecurity({ host, port, tls, allowInsecureTLS });
-  return {
-    port: sec.port,
-    tls: sec.implicitTls,
-    autotls: sec.implicitTls ? 'never' : 'always',
-    tlsOptions: { rejectUnauthorized: sec.rejectUnauthorized }
-  };
-}
-
-function getImapConfigForAccount(account) {
+// v2.0.0 / v9.0: IMAP über ImapFlow (lib/imapClient.js). Verschlüsselung nach
+// security.imapTransportSecurity — ohne TLS-Port ist STARTTLS Pflicht
+// (Klartext nur zu localhost).
+function imapSettingsForAccount(account) {
+  if (!account?.imap?.host) throw new Error('Für dieses Konto ist kein IMAP-Server eingerichtet');
   if (account._secretsLocked && !account.imap.password) throw new Error(SECRETS_LOCKED_MESSAGE);
   return {
-    imap: {
-      user: account.imap.username,
-      password: account.imap.password,
-      host: account.imap.host,
-      ...nodeImapTransport({ ...account.imap, allowInsecureTLS: account.allowInsecureTLS }),
-      authTimeout: 15000,
-      connTimeout: 30000
-    }
+    host: account.imap.host,
+    port: account.imap.port,
+    tls: account.imap.tls,
+    allowInsecureTLS: account.allowInsecureTLS,
+    user: account.imap.username,
+    pass: account.imap.password
   };
 }
 
-// ── IMAP Connection Pool ────────────────────────────────────────────────────
-// Keeps one live IMAP connection per account, reconnects transparently on error.
-// Avoids the TCP handshake + TLS + auth overhead (typically 1–3s) on every fetch.
-const imapPool = new Map(); // accountId → { connection, busy }
-const IMAP_IDLE_TTL = 5 * 60 * 1000; // close connections idle for > 5 minutes
+// ── IMAP-Verbindungspool ─────────────────────────────────────────────────────
+// Eine ruhende Verbindung pro Konto (5 Min.) spart Verbindungsaufbau, TLS und
+// Login (typisch 1–3s) bei jedem Abruf. Details in lib/imapClient.js.
+const imapPool = imapClient.createImapPool({ log: (msg) => console.log(msg) });
+app.on('before-quit', () => imapPool.closeAll());
 
-const imapPoolSweepInterval = setInterval(() => {
-  const now = Date.now();
-  for (const [id, entry] of imapPool) {
-    if (!entry.busy && (now - entry.lastUsed) > IMAP_IDLE_TTL) {
-      try { entry.connection.end(); } catch (_) {}
-      imapPool.delete(id);
-      console.log(`[IMAPPool] Closed idle connection for ${id}`);
-    }
-  }
-}, 60_000);
-
-async function getPooledImapConnection(account) {
-  const entry = imapPool.get(account.id);
-  if (entry && !entry.busy) {
-    try {
-      entry.busy = true;
-      entry.lastUsed = Date.now();
-      return entry.connection;
-    } catch (_) {
-      imapPool.delete(account.id);
-    }
-  }
-  // Create a new connection and attach an error listener so socket errors
-  // don't bubble up as uncaught exceptions — the pool will recreate on next use.
-  const config = getImapConfigForAccount(account);
-  const connection = await imapSimple.connect(config);
-  connection.imap.on('error', (err) => {
-    console.warn(`[IMAPPool] socket error for ${account.id}:`, err?.message);
-    const e = imapPool.get(account.id);
-    if (e?.connection === connection) imapPool.delete(account.id);
-  });
-  connection.imap.on('close', () => {
-    const e = imapPool.get(account.id);
-    if (e?.connection === connection) imapPool.delete(account.id);
-  });
-  const current = imapPool.get(account.id);
-  if (current?.busy) {
-    // Pool-Slot ist gerade belegt — Überlauf-Verbindung nicht registrieren,
-    // sonst würde der Release des anderen Aufrufers unsere Verbindung freigeben.
-    connection.__overflow = true;
-  } else {
-    if (current) { try { current.connection.end(); } catch (_) {} }
-    imapPool.set(account.id, { connection, busy: true, lastUsed: Date.now() });
-  }
-  return connection;
+// fn(client) in einer IMAP-Sitzung des Kontos ausführen.
+// options.pooled (Standard true): Pool-Verbindung, sonst eine eigene.
+// options.timeoutMs: Gesamtbudget inkl. Verbindungsaufbau.
+async function withImapAccount(account, fn, options = {}) {
+  return imapClient.runImapSession(
+    { pool: imapPool, key: account.id, settings: imapSettingsForAccount(account) },
+    fn,
+    options
+  );
 }
 
-function releaseImapConnection(accountId, destroy = false, connection = null) {
-  if (connection?.__overflow) {
-    try { connection.end(); } catch (_) {}
-    return;
-  }
-  const entry = imapPool.get(accountId);
-  if (!entry) return;
-  if (connection && entry.connection !== connection) return;
-  if (destroy) {
-    try { entry.connection.end(); } catch (_) {}
-    imapPool.delete(accountId);
-  } else {
-    entry.busy = false;
-    entry.lastUsed = Date.now();
-  }
-}
-
-// Clean up all pooled connections on quit
-app.on('before-quit', () => {
-  clearInterval(imapPoolSweepInterval);
-  for (const [, entry] of imapPool) {
-    try { entry.connection.end(); } catch (_) {}
-  }
-  imapPool.clear();
-});
-
-// v2.8.4: Find the Sent folder by \Sent attribute or common names
-async function findSentFolderName(connection) {
-  try {
-    const boxes = await connection.getBoxes();
-    const COMMON_SENT = ['Sent', 'Sent Items', 'Sent Mail', '[Gmail]/Sent Mail',
-      'INBOX.Sent', 'Gesendet', 'INBOX.Gesendet', 'Gesendete Elemente'];
-
-    const search = (boxes, prefix) => {
-      for (const [name, box] of Object.entries(boxes)) {
-        const sep = box.delimiter || '/';
-        const fullName = prefix ? `${prefix}${sep}${name}` : name;
-        if (box.attribs && (box.attribs.includes('\\Sent') || box.attribs.includes('\\sent')))
-          return fullName;
-        if (box.children) {
-          const found = search(box.children, fullName);
-          if (found) return found;
-        }
-      }
-      return null;
-    };
-
-    const byAttrib = search(boxes, '');
-    if (byAttrib) return byAttrib;
-
-    // Collect all folder names and try common patterns
-    const allNames = [];
-    const collect = (boxes, prefix) => {
-      for (const [name, box] of Object.entries(boxes)) {
-        const sep = box.delimiter || '/';
-        const fullName = prefix ? `${prefix}${sep}${name}` : name;
-        allNames.push(fullName);
-        if (box.children) collect(box.children, fullName);
-      }
-    };
-    collect(boxes, '');
-
-    for (const common of COMMON_SENT) {
-      const found = allNames.find(n => n.toLowerCase() === common.toLowerCase());
-      if (found) return found;
-    }
-    return null;
-  } catch (e) {
-    console.error('[Sent] findSentFolderName error:', e);
-    return null;
-  }
+// Listeneintrag für den Renderer (Felder wie vor v9.0)
+function imapListEntry(msg) {
+  const { cc, flagged, ...entry } = imapClient.summarizeMessage(msg);
+  return { ...entry, preview: '' };
 }
 
 // v6.13.1: Gesendete Mail als Kopie in den IMAP-Gesendet-Ordner schreiben.
 //
 // Lag vorher inline in smtp:sendForAccount — mit zwei Fehlern, die vor allem
 // Weiterleitungen trafen, weil nur die die Originalanhänge mitschleppen:
-//   1. ein fixes 15s-Timeout über Connect + Login + getBoxes + APPEND. Eine
+//   1. ein fixes 15s-Timeout über Connect + Login + LIST + APPEND. Eine
 //      Antwort ist ein paar KB und durch, bevor der Timer läuft; eine
 //      Weiterleitung mit 3 MB Anhang lief regelmässig hinein.
 //   2. `newline: 'unix'` — RFC 3501 verlangt CRLF im APPEND-Literal; strenge
@@ -1253,7 +1139,6 @@ async function findSentFolderName(connection) {
 // Beides scheiterte lautlos (nur console.error), darum landet ein Fehlschlag
 // jetzt auch im Logbuch.
 async function saveToSentFolder(account, mailOptions, context = '', messageId = null) {
-  let imapConn;
   try {
     if (!account?.imap?.host) return; // Konto ohne IMAP — nichts zu tun
 
@@ -1277,40 +1162,27 @@ async function saveToSentFolder(account, mailOptions, context = '', messageId = 
     );
 
     // Timeout mit der Nachrichtengrösse skalieren: 30s Grundbudget für
-    // Connect/Login/getBoxes, plus 20s pro MB Upload, gedeckelt bei 5 Minuten.
+    // Connect/Login/LIST, plus 20s pro MB Upload, gedeckelt bei 5 Minuten.
     const megabytes = rawMessage.length / (1024 * 1024);
     const timeoutMs = Math.min(300_000, 30_000 + Math.ceil(megabytes) * 20_000);
 
-    let timer;
-    await Promise.race([
-      (async () => {
-        imapConn = await imapSimple.connect(getImapConfigForAccount(account));
-        const sentFolder = await findSentFolderName(imapConn);
-        if (!sentFolder) throw new Error('Kein Gesendet-Ordner auf dem Server gefunden');
-        await new Promise((resolve, reject) => {
-          // v7.1: KEINE date-Option — node-imap prüft sie mit dem in Node 22
-          // (Electron 41) entfernten util.isDate und crashte mit "isDate is
-          // not a function". Seit dem Electron-Upgrade scheiterte dadurch
-          // JEDE Gesendet-Ablage still (nur Logbuch-Eintrag). Ohne date
-          // stempelt der Server die aktuelle Zeit — für soeben gesendete
-          // Mails genau richtig.
-          imapConn.imap.append(rawMessage, { mailbox: sentFolder, flags: ['\\Seen'] },
-            err => err ? reject(err) : resolve());
-        });
-      })(),
-      new Promise((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`IMAP-APPEND-Timeout nach ${Math.round(timeoutMs / 1000)}s (${megabytes.toFixed(1)} MB)`)),
-          timeoutMs
-        );
-      })
-    ]).finally(() => clearTimeout(timer));
+    await withImapAccount(account, async (client) => {
+      const sentFolder = imapClient.findSentFolder(await client.list());
+      if (!sentFolder) throw new Error('Kein Gesendet-Ordner auf dem Server gefunden');
+      // Ohne Datum stempelt der Server die aktuelle Zeit — für soeben
+      // gesendete Mails genau richtig.
+      await client.append(sentFolder, rawMessage, ['\\Seen']);
+    }, {
+      // Eigene Verbindung: ein grosser Upload soll den Pool nicht blockieren
+      pooled: false,
+      timeoutMs,
+      timeoutMessage: `IMAP-APPEND-Timeout nach ${Math.round(timeoutMs / 1000)}s (${megabytes.toFixed(1)} MB)`
+    });
   } catch (err) {
-    console.error('[Sent] Kopie im Gesendet-Ordner fehlgeschlagen:', err.message);
+    const message = imapClient.imapErrorMessage(err);
+    console.error('[Sent] Kopie im Gesendet-Ordner fehlgeschlagen:', message);
     addLogEntry('error', 'Mail gesendet, aber nicht im Gesendet-Ordner gespeichert',
-      `${context ? context + ' — ' : ''}${err.message}`);
-  } finally {
-    if (imapConn) try { await imapConn.end(); } catch (_) {}
+      `${context ? context + ' — ' : ''}${message}`);
   }
 }
 
@@ -2343,11 +2215,10 @@ ipcMain.handle('accounts:save', async (event, data) => {
       }
     }
 
-    // Close pooled connections for any removed accounts
-    const newIds = new Set((data.accounts || []).map(a => a.id));
-    for (const [id] of imapPool) {
-      if (!newIds.has(id)) releaseImapConnection(id, true);
-    }
+    // Pool-Verbindungen nicht weiterverwenden: Konten können entfernt oder
+    // Server/Zugangsdaten geändert worden sein (sonst liefe der nächste Abruf
+    // bis zu 5 Min. über die alte Sitzung)
+    for (const id of imapPool.keys()) imapPool.drop(id);
 
     // v9.0: Der Renderer kennt keine Passwörter mehr (accounts:load liefert nur
     // passwordSet). Leere Passwortfelder behalten den gespeicherten Wert.
@@ -2523,7 +2394,7 @@ ipcMain.handle('profile:import', async (event, { password, deleteFile = true } =
     pendingProfileImport = null;
 
     for (const id of merged.importedAccountIds) {
-      if (imapPool.has(id)) releaseImapConnection(id, true);
+      imapPool.drop(id);
       invalidateGraphTokenCache(id);
     }
     for (const [id, blob] of Object.entries(merged.msalCaches)) {
@@ -2563,172 +2434,112 @@ ipcMain.handle('profile:cancelImport', async () => {
 const storedAccountPart = (accountId, part) => (accountId ? getAccountById(accountId)?.[part] : undefined);
 
 ipcMain.handle('imap:test', async (event, settings) => {
+  let client;
   try {
-    const config = {
-      imap: {
-        user: settings.username,
-        password: security.resolveTestPassword(settings, storedAccountPart(settings.accountId, 'imap')),
-        host: settings.host,
-        ...nodeImapTransport(settings),
-        authTimeout: 10000
-      }
-    };
-
-    const connection = await imapSimple.connect(config);
-    await connection.end();
+    client = await imapClient.openImap({
+      host: settings.host,
+      port: settings.port,
+      tls: settings.tls,
+      allowInsecureTLS: settings.allowInsecureTLS,
+      user: settings.username,
+      pass: security.resolveTestPassword(settings, storedAccountPart(settings.accountId, 'imap'))
+    }, { connectionTimeout: 15_000, greetingTimeout: 10_000 });
     return { success: true, message: 'Verbindung erfolgreich!' };
   } catch (error) {
-    return { success: false, error: security.describeTransportError(error) };
+    return { success: false, error: imapClient.imapErrorMessage(error) };
+  } finally {
+    imapClient.logoutQuietly(client);
   }
 });
 
+// Neue ungelesene Mails melden (einzeln oder gebündelt)
+function notifyNewImapMail(accountId, emails, unreadCount) {
+  const previousUnread = store.get(`unreadCount_${accountId}`, 0);
+  const settings = store.get('appSettings', {});
+  if (settings.notificationsEnabled !== false && unreadCount > previousUnread) {
+    const newCount = unreadCount - previousUnread;
+    const newEmails = emails.filter(e => !e.seen).slice(0, newCount);
+    const focusApp = () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } };
+
+    if (newCount > 5) {
+      // Gebündelte Benachrichtigung
+      showNotification(
+        `${newCount} neue E-Mails`,
+        newEmails.slice(0, 3).map(e => `• ${e.fromName}: ${e.subject}`).join('\n') +
+          (newCount > 3 ? `\n• … und ${newCount - 3} weitere` : ''),
+        focusApp
+      );
+    } else {
+      // Einzelne Benachrichtigung pro Mail
+      for (const email of newEmails) {
+        showNotification(
+          `Neue E-Mail von ${email.fromName}`,
+          email.subject,
+          () => {
+            focusApp();
+            mainWindow.webContents.send('email:open', { accountId, uid: email.uid });
+          }
+        );
+      }
+    }
+  }
+
+  // Nur bei Änderung schreiben — store.set schreibt die komplette
+  // verschlüsselte Config synchron, und das hier läuft bei jedem Poll.
+  if (unreadCount !== previousUnread) {
+    store.set(`unreadCount_${accountId}`, unreadCount);
+  }
+}
+
 // Fetch emails for specific account (v1.10.0: OAuth2 support)
-// v2.3.1: Fixed IMAP fetch to load ALL emails (no limit by default)
+// v2.3.1: limit 0 = alle Mails
 ipcMain.handle('imap:fetchEmailsForAccount', async (event, accountId, options = {}) => {
   const account = getAccountById(accountId);
-  
   if (!account) {
     return { success: false, error: 'Konto nicht gefunden' };
   }
 
-  // v2.3.1: Changed default limit from 50 to 0 (0 = no limit, fetch all emails)
   const { folder = 'INBOX', limit = 0, offset = 0 } = options;
 
-  let connection;
-  let usedPool = false;
   try {
-    try {
-      connection = await getPooledImapConnection(account);
-      usedPool = true;
-    } catch (_) {
-      // Pool failed (e.g. connection died) — fall back to fresh connection
-      const config = getImapConfigForAccount(account);
-      connection = await imapSimple.connect(config);
-    }
-    await connection.openBox(folder);
+    return await withImapAccount(account, (client) => imapClient.withMailbox(client, folder, async (mailbox) => {
+      // Erst die UID-Liste holen (nur Zahlen, billig), dann Envelope und
+      // Struktur nur für die angefragte Seite.
+      const allUids = mailbox.exists ? ((await client.search({ all: true }, { uid: true })) || []) : [];
+      allUids.sort((a, b) => b - a); // neueste zuerst (höhere UID = neuer)
+      const totalCount = allUids.length;
+      const pageUids = limit > 0 ? allUids.slice(offset, offset + limit) : allUids.slice(offset);
 
-    // v2.8.3: Header-only fetch for fast listing (full body only when viewing email)
-    const fetchOptions = {
-      bodies: ['HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)'],
-      markSeen: false,
-      struct: true
-    };
+      let messages = [];
+      if (pageUids.length > 0) {
+        const range = pageUids.length === totalCount ? '1:*' : pageUids;
+        messages = await client.fetchAll(range, imapClient.LIST_FETCH_QUERY, { uid: true });
+        messages.sort((a, b) => b.uid - a.uid);
+      }
 
-    // Erst die UID-Liste holen (nur Zahlen, billig), dann Header nur für die
-    // angefragte Seite — vorher wurden bei jedem Refresh die Header des
-    // gesamten Postfachs geladen und erst danach zugeschnitten.
-    const allUids = await new Promise((resolve, reject) => {
-      connection.imap.search(['ALL'], (err, uids) => err ? reject(err) : resolve(uids || []));
-    });
-    allUids.sort((a, b) => b - a); // newest first (higher UID = newer)
-    const totalCount = allUids.length;
-    const pageUids = limit > 0 ? allUids.slice(offset, offset + limit) : allUids.slice(offset);
+      const emails = messages.map(imapListEntry);
+      const unreadCount = emails.filter(e => !e.seen).length;
+      notifyNewImapMail(accountId, emails, unreadCount);
 
-    let messagesToProcess = [];
-    if (pageUids.length > 0) {
-      // v6.11.0 FIX: UIDs einzeln übergeben (Spread) — der frühere Komma-
-      // String wurde von node-imaps validateUIDList per parseInt still auf
-      // die ERSTE UID gestutzt: seit v6.8.0 lieferte jede INBOX-Seite nur
-      // 1 Mail (kaschiert durch IndexedDB-Cache und Background-Loader).
-      const searchCriteria = pageUids.length === totalCount
-        ? ['ALL']
-        : [['UID', ...pageUids]];
-      messagesToProcess = await connection.search(searchCriteria, fetchOptions);
-      messagesToProcess.sort((a, b) => b.attributes.uid - a.attributes.uid);
-    }
+      // v6.9.0: Absender fürs Adress-Autocomplete merken
+      learnContactsFromEmails(emails);
 
-    // Track unread count for notifications
-    let unreadCount = 0;
-    const previousUnread = store.get(`unreadCount_${accountId}`, 0);
-
-    const emails = messagesToProcess.map(msg => {
-      const header = msg.parts.find(p => p.which.includes('HEADER'));
-      const h = header?.body || {};
-      const isUnread = !msg.attributes.flags.includes('\\Seen');
-      if (isUnread) unreadCount++;
-
-      const fromRaw = (h.from || ['Unbekannt'])[0];
-      const fromMatch = fromRaw.match(/^(.*?)\s*<(.+?)>$/);
-      const fromName = fromMatch
-        ? fromMatch[1].replace(/^["']+|["']+$/g, '').trim() || fromMatch[2]
-        : fromRaw.split('@')[0].trim();
+      // v6.6.0: Mail-Regeln auf neue Mails anwenden (markRead/move/delete/snooze).
+      // Verschobene/gelöschte Mails werden aus emails entfernt — der Renderer
+      // sieht sie also gar nicht erst.
+      const filtered = await runRulesOnFetchedEmails(account, folder, emails, 'imap', client);
 
       return {
-        uid: msg.attributes.uid,
-        subject: (h.subject || ['(Kein Betreff)'])[0],
-        from: fromRaw,
-        fromName,
-        to: (h.to || [''])[0],
-        // v6.11.0: für Undo (imap:findAndMove sucht per Message-ID)
-        messageId: (h['message-id'] || [null])[0],
-        date: msg.attributes.date || (h.date ? new Date(h.date[0]) : new Date()),
-        seen: !isUnread,
-        hasAttachments: Array.isArray(msg.attributes.struct) &&
-          msg.attributes.struct.some(p => p.disposition?.type?.toLowerCase() === 'attachment'),
-        preview: ''
+        success: true,
+        emails: filtered,
+        unreadCount,
+        total: totalCount,
+        hasMore: limit > 0 ? (offset + limit < totalCount) : false
       };
-    });
-
-    // Check for new unread emails and notify
-    const settings = store.get('appSettings', {});
-    if (settings.notificationsEnabled !== false && unreadCount > previousUnread) {
-      const newCount = unreadCount - previousUnread;
-      const newEmails = emails.filter(e => !e.seen).slice(0, newCount);
-      const focusApp = () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } };
-
-      if (newCount > 5) {
-        // Gebündelte Benachrichtigung
-        showNotification(
-          `${newCount} neue E-Mails`,
-          newEmails.slice(0, 3).map(e => `• ${e.fromName}: ${e.subject}`).join('\n') +
-            (newCount > 3 ? `\n• … und ${newCount - 3} weitere` : ''),
-          focusApp
-        );
-      } else {
-        // Einzelne Benachrichtigung pro Mail
-        for (const email of newEmails) {
-          showNotification(
-            `Neue E-Mail von ${email.fromName}`,
-            email.subject,
-            () => {
-              focusApp();
-              mainWindow.webContents.send('email:open', { accountId, uid: email.uid });
-            }
-          );
-        }
-      }
-    }
-
-    // Nur bei Änderung schreiben — store.set schreibt die komplette
-    // verschlüsselte Config synchron, und das hier läuft bei jedem Poll.
-    if (unreadCount !== previousUnread) {
-      store.set(`unreadCount_${accountId}`, unreadCount);
-    }
-
-    // v6.9.0: Absender fürs Adress-Autocomplete merken
-    learnContactsFromEmails(emails);
-
-    // v6.6.0: Mail-Regeln auf neue Mails anwenden (markRead/move/delete/snooze).
-    // Verschobene/gelöschte Mails werden aus emails entfernt — der Renderer
-    // sieht sie also gar nicht erst.
-    const filtered = await runRulesOnFetchedEmails(account, folder, emails, 'imap', connection);
-
-    return {
-      success: true,
-      emails: filtered,
-      unreadCount,
-      total: totalCount,
-      hasMore: limit > 0 ? (offset + limit < totalCount) : false
-    };
+    }));
   } catch (error) {
     console.error('IMAP Fehler:', error);
-    if (usedPool) releaseImapConnection(accountId, true, connection); // destroy broken connection
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) {
-      if (usedPool) releaseImapConnection(accountId, false, connection); // return to pool
-      else try { await connection.end(); } catch (_) {}
-    }
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
@@ -2738,27 +2549,18 @@ ipcMain.handle('imap:fetchEmailForAccount', async (event, accountId, uid, folder
   const account = getAccountById(accountId);
   if (!account) return { success: false, error: 'Konto nicht gefunden' };
 
-  let connection;
-  let usedPool = false;
   try {
-    try {
-      connection = await getPooledImapConnection(account);
-      usedPool = true;
-    } catch (_) {
-      const config = getImapConfigForAccount(account);
-      connection = await imapSimple.connect(config);
-    }
-    await connection.openBox(folder);
-
-    // v8.3.1: markSeen:false (BODY.PEEK) — das Laden der Vorschau darf die
+    const messageUid = imapClient.toUid(uid);
+    // v8.3.1: ImapFlow lädt die Quelle per BODY.PEEK[] — das Öffnen darf die
     // Mail NICHT als gelesen markieren; das entscheidet allein die
     // Einstellung «Als gelesen markieren» im Renderer.
-    const messages = await connection.search([['UID', uid]], { bodies: [''], markSeen: false, struct: true });
-    if (messages.length === 0) return { success: false, error: 'E-Mail nicht gefunden' };
+    const message = await withImapAccount(account, (client) => imapClient.withMailbox(client, folder, () =>
+      client.fetchOne(String(messageUid), { uid: true, flags: true, source: true }, { uid: true })
+    ));
+    if (!message || !message.source) return { success: false, error: 'E-Mail nicht gefunden' };
 
-    const all = messages[0].parts.find(p => p.which === '');
-    const parsed = await simpleParser(all.body);
-    const seenFlag = (messages[0].attributes?.flags || []).includes('\\Seen');
+    const parsed = await simpleParser(message.source);
+    const seenFlag = imapClient.hasFlag(message, '\\Seen');
 
     // v7.2.0: Kalenderteile haben oft keinen Dateinamen — normalizeAttachments
     // vergibt einen und markiert sie, damit der Renderer sie als Einladung zeigt.
@@ -2792,13 +2594,7 @@ ipcMain.handle('imap:fetchEmailForAccount', async (event, accountId, uid, folder
     };
   } catch (error) {
     console.error('IMAP Fehler:', error);
-    if (usedPool) releaseImapConnection(accountId, true, connection);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) {
-      if (usedPool) releaseImapConnection(accountId, false, connection);
-      else try { await connection.end(); } catch (_) {}
-    }
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
@@ -2929,189 +2725,111 @@ ipcMain.handle('smtp:test', async (event, settings) => {
 
 // ============ NEW v1.8.0 IMAP OPERATIONS ============
 
-// Delete email
-// v1.10.0: OAuth2 support for delete
+// Endgültig löschen
+// v9.0: UID EXPUNGE (UIDPLUS) — entfernt nur diese Mail. Vorher räumte ein
+// nacktes EXPUNGE alles ab, was irgendein Client mit \Deleted markiert hatte.
 ipcMain.handle('imap:deleteEmail', async (event, accountId, uid, folder = 'INBOX') => {
   const account = getAccountById(accountId);
-
   if (!account) {
     return { success: false, error: 'Konto nicht gefunden' };
   }
 
-  let connection;
-  const DELETE_TIMEOUT_MS = 15000; // 15s max — prevents UI freeze on slow/broken servers
-
   try {
-    await Promise.race([
-      (async () => {
-        const config = getImapConfigForAccount(account);
-        connection = await imapSimple.connect(config);
-        await connection.openBox(folder);
-        await connection.addFlags(uid, ['\\Deleted'], { uid: true });
-        await connection.imap.expunge();
-      })(),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('IMAP delete timed out after 15s')), DELETE_TIMEOUT_MS)
-      )
-    ]);
-
+    const messageUid = imapClient.toUid(uid);
+    // 15s max — hängende Server dürfen die UI nicht einfrieren
+    await withImapAccount(account, (client) => imapClient.withMailbox(client, folder, () =>
+      client.messageDelete(String(messageUid), { uid: true })
+    ), { timeoutMs: 15_000, timeoutMessage: 'IMAP-Löschen: Timeout nach 15s' });
     return { success: true, message: 'E-Mail gelöscht' };
   } catch (error) {
     console.error('IMAP Delete Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
 // Mark email as read/unread
-// v1.10.0: OAuth2 support
 ipcMain.handle('imap:markAsRead', async (event, accountId, uid, isRead = true, folder = 'INBOX') => {
   const account = getAccountById(accountId);
-
   if (!account) {
     return { success: false, error: 'Konto nicht gefunden' };
   }
 
-  let connection;
   try {
-    const config = getImapConfigForAccount(account);
-    connection = await imapSimple.connect(config);
-    await connection.openBox(folder);
-
-    if (isRead) {
-      await connection.addFlags(uid, ['\\Seen'], { uid: true });
-    } else {
-      await connection.delFlags(uid, ['\\Seen'], { uid: true });
-    }
-
+    const messageUid = imapClient.toUid(uid);
+    await withImapAccount(account, (client) => imapClient.withMailbox(client, folder, () => (isRead
+      ? client.messageFlagsAdd(String(messageUid), ['\\Seen'], { uid: true })
+      : client.messageFlagsRemove(String(messageUid), ['\\Seen'], { uid: true }))
+    ), { timeoutMs: 20_000, timeoutMessage: 'IMAP: Timeout nach 20s' });
     return { success: true, message: isRead ? 'Als gelesen markiert' : 'Als ungelesen markiert' };
   } catch (error) {
     console.error('IMAP Mark Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
-// Move email to folder
-// v1.10.0: OAuth2 support
+// Mail in einen Ordner verschieben (Ziel wird bei Bedarf angelegt).
+// v9.0: MOVE, wo der Server es kann; sonst COPY + UID EXPUNGE nur dieser Mail.
 ipcMain.handle('imap:moveEmail', async (event, accountId, uid, sourceFolder, destFolder) => {
   const account = getAccountById(accountId);
-
   if (!account) {
     return { success: false, error: 'Konto nicht gefunden' };
   }
+  if (typeof destFolder !== 'string' || !destFolder.trim()) {
+    return { success: false, error: 'Kein Zielordner angegeben' };
+  }
 
-  let connection;
   try {
-    const config = getImapConfigForAccount(account);
-    connection = await imapSimple.connect(config);
-
-    // Create destination folder if it doesn't exist
-    try {
-      await connection.imap.addBox(destFolder);
-    } catch (_) { /* already exists — ignore */ }
-
-    await connection.openBox(sourceFolder);
-
-    // Copy to destination folder
-    await connection.imap.copy(uid, destFolder, { uid: true });
-
-    // Delete from source folder
-    await connection.addFlags(uid, ['\\Deleted'], { uid: true });
-    await connection.imap.expunge();
-
+    const messageUid = imapClient.toUid(uid);
+    await withImapAccount(account, async (client) => {
+      try { await client.mailboxCreate(destFolder); } catch (_) { /* existiert schon */ }
+      await imapClient.withMailbox(client, sourceFolder, async () => {
+        const moved = await client.messageMove(String(messageUid), destFolder, { uid: true });
+        if (!moved) throw new Error('E-Mail nicht gefunden');
+      });
+    }, { timeoutMs: 30_000, timeoutMessage: 'IMAP-Verschieben: Timeout nach 30s' });
     return { success: true, message: 'E-Mail verschoben' };
   } catch (error) {
     console.error('IMAP Move Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
 // ── v6.10.0: Papierkorb & Archiv (Outlook-Semantik) ─────────────────────────
 // Löschen verschiebt in den Papierkorb statt endgültig zu expungen; Archivieren
 // verschiebt in den Archiv-Ordner. Spezialordner werden bevorzugt über
-// SPECIAL-USE-Attribute (RFC 6154) erkannt, sonst über übliche Namen, und bei
-// Bedarf angelegt.
-function flattenImapBoxes(boxes, prefix = '', out = []) {
-  for (const [name, box] of Object.entries(boxes || {})) {
-    const full = prefix ? prefix + (box.delimiter || '/') + name : name;
-    const attribs = [...(box.attribs || []), box.special_use_attrib]
-      .filter(Boolean)
-      .map(a => String(a).toLowerCase());
-    out.push({ name, full, attribs });
-    if (box.children) flattenImapBoxes(box.children, full, out);
-  }
-  return out;
-}
-
-function findSpecialImapFolder(boxes, kind) {
-  const flat = flattenImapBoxes(boxes);
-  const attrib = kind === 'trash' ? '\\trash' : '\\archive';
-  const names = kind === 'trash'
-    ? ['trash', 'deleted items', 'deleted', 'deleted messages', 'papierkorb', 'gelöschte elemente', 'geloeschte elemente', 'bin', 'corbeille', 'cestino', 'papelera']
-    : ['archive', 'archiv', 'archives'];
-  const byAttrib = flat.find(b => b.attribs.includes(attrib));
-  if (byAttrib) return byAttrib.full;
-  // Namens-Fallback NUR auf Top-Level oder direkt unter INBOX — tief
-  // verschachtelte Treffer (z.B. ein eigener Sortierordner "Foo/Archive")
-  // sind fast nie der echte Spezialordner. Lieber einen sauberen
-  // Top-Level-Ordner anlegen als in Nutzer-Ordner zu verschieben.
-  const byName = flat.find(b => {
-    if (!names.includes(b.name.toLowerCase())) return false;
-    const depth = (b.full.match(/[./]/g) || []).length;
-    return depth === 0 || (depth === 1 && /^inbox[./]/i.test(b.full));
-  });
-  return byName ? byName.full : null;
-}
-
+// SPECIAL-USE-Attribute (RFC 6154) erkannt, sonst über übliche Namen
+// (imapClient.findSpecialFolder), und bei Bedarf angelegt.
 async function moveToSpecialImapFolder(accountId, uid, folder, kind) {
   const account = getAccountById(accountId);
   if (!account) return { success: false, error: 'Konto nicht gefunden' };
 
-  let connection;
-  const TIMEOUT_MS = 20000; // hängende Server dürfen die UI nicht blockieren
+  const label = kind === 'trash' ? 'Papierkorb' : 'Archiv';
   try {
-    return await Promise.race([
-      (async () => {
-        const config = getImapConfigForAccount(account);
-        connection = await imapSimple.connect(config);
-        const boxes = await connection.getBoxes();
-        let dest = findSpecialImapFolder(boxes, kind);
-        if (!dest) {
-          const base = kind === 'trash' ? 'Trash' : 'Archive';
-          // v7.0: Namespace beachten — Server, die alle Ordner unter INBOX
-          // führen (Dovecot-Personal-Namespace), lehnen Top-Level-Ordner mit
-          // "nonexistent namespace" ab. Dann INBOX.<Name> anlegen.
-          const inboxKey = Object.keys(boxes || {}).find(k => k.toUpperCase() === 'INBOX');
-          const topLevelOthers = Object.keys(boxes || {}).filter(k => k.toUpperCase() !== 'INBOX');
-          if (inboxKey && topLevelOthers.length === 0) {
-            const delim = boxes[inboxKey].delimiter || '.';
-            dest = `${inboxKey}${delim}${base}`;
-          } else {
-            dest = base;
-          }
-          try { await connection.addBox(dest); } catch (_) { /* existiert schon */ }
+    const messageUid = imapClient.toUid(uid);
+    return await withImapAccount(account, async (client) => {
+      let dest = imapClient.findSpecialFolder(await client.list(), kind);
+      if (!dest) {
+        // ImapFlow setzt das Namespace-Präfix selbst — Server, die alle
+        // Ordner unter INBOX führen (Dovecot), bekommen «INBOX.Trash».
+        const base = kind === 'trash' ? 'Trash' : 'Archive';
+        try {
+          dest = (await client.mailboxCreate(base))?.path || base;
+        } catch (_) {
+          dest = base;
         }
-        if (dest === folder) {
-          return { success: false, error: 'E-Mail ist bereits in diesem Ordner' };
-        }
-        await connection.openBox(folder);
-        await connection.moveMessage(String(uid), dest);
-        return { success: true, destFolder: dest };
-      })(),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`IMAP-${kind === 'trash' ? 'Papierkorb' : 'Archiv'}-Vorgang: Timeout nach 20s`)), TIMEOUT_MS)
-      )
-    ]);
+      }
+      if (dest === folder) {
+        return { success: false, error: 'E-Mail ist bereits in diesem Ordner' };
+      }
+      await imapClient.withMailbox(client, folder, async () => {
+        const moved = await client.messageMove(String(messageUid), dest, { uid: true });
+        if (!moved) throw new Error('E-Mail nicht gefunden');
+      });
+      return { success: true, destFolder: dest };
+    }, { timeoutMs: 20_000, timeoutMessage: `IMAP-${label}-Vorgang: Timeout nach 20s` });
   } catch (error) {
     console.error(`IMAP ${kind} Fehler:`, error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 }
 
@@ -3125,34 +2843,19 @@ ipcMain.handle('imap:findAndMove', async (event, accountId, fromFolder, toFolder
     return { success: false, error: 'Keine Message-ID — Rückgängig nicht möglich' };
   }
 
-  let connection;
-  const TIMEOUT_MS = 20000;
   try {
-    return await Promise.race([
-      (async () => {
-        const config = getImapConfigForAccount(account);
-        connection = await imapSimple.connect(config);
-        await connection.openBox(fromFolder);
-        const found = await connection.search(
-          [['HEADER', 'MESSAGE-ID', messageId]],
-          { bodies: ['HEADER.FIELDS (MESSAGE-ID)'], struct: false }
-        );
-        if (!found || found.length === 0) {
-          return { success: false, error: 'E-Mail im Zielordner nicht gefunden' };
-        }
-        const uid = found[found.length - 1].attributes.uid;
-        await connection.moveMessage(String(uid), toFolder);
-        return { success: true };
-      })(),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Rückgängig: Timeout nach 20s')), TIMEOUT_MS)
-      )
-    ]);
+    return await withImapAccount(account, (client) => imapClient.withMailbox(client, fromFolder, async () => {
+      const found = (await client.search({ header: { 'message-id': messageId.trim() } }, { uid: true })) || [];
+      if (found.length === 0) {
+        return { success: false, error: 'E-Mail im Zielordner nicht gefunden' };
+      }
+      // Bei Duplikaten die zuletzt eingegangene Kopie nehmen
+      await client.messageMove(String(Math.max(...found)), toFolder, { uid: true });
+      return { success: true };
+    }), { timeoutMs: 20_000, timeoutMessage: 'Rückgängig: Timeout nach 20s' });
   } catch (error) {
     console.error('IMAP findAndMove Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
@@ -3207,127 +2910,75 @@ ipcMain.handle('graph:archiveEmail', async (event, accountId, messageId) => {
 });
 
 // List folders for account
-// v1.10.0: OAuth2 support
+// v9.0: LIST über ImapFlow → Baum { name, path, type, specialUse, delimiter, children }
 ipcMain.handle('imap:listFolders', async (event, accountId) => {
   const account = getAccountById(accountId);
   if (!account) return { success: false, error: 'Konto nicht gefunden' };
 
-  let connection;
   try {
-    const config = getImapConfigForAccount(account);
-    connection = await imapSimple.connect(config);
-    const boxes = await connection.getBoxes();
-
+    const list = await withImapAccount(account, (client) => client.list());
     // v6.10.0: SPECIAL-USE-Attribute (RFC 6154) haben Vorrang vor Namensraten —
-    // sonst wird z.B. ein französischer Papierkorb ("Corbeille") nicht erkannt
-    // und die Papierkorb-Semantik im Renderer greift dort nicht.
-    const specialUseType = (box) => {
-      const attribs = [...(box.attribs || []), box.special_use_attrib]
-        .filter(Boolean).map(a => String(a).toLowerCase());
-      if (attribs.includes('\\trash')) return 'trash';
-      if (attribs.includes('\\sent')) return 'sent';
-      if (attribs.includes('\\drafts')) return 'drafts';
-      if (attribs.includes('\\junk')) return 'spam';
-      if (attribs.includes('\\archive')) return 'archive';
-      return null;
-    };
-
-    const parseFolders = (boxMap, prefix = '') => {
-      const folders = [];
-      for (const name in boxMap) {
-        const box = boxMap[name];
-        const sep = box.delimiter || '/';
-        const fullPath = prefix ? `${prefix}${sep}${name}` : name;
-        const nameLower = name.toLowerCase();
-        let type = 'folder';
-        if (nameLower === 'inbox') type = 'inbox';
-        else if (specialUseType(box)) type = specialUseType(box);
-        else if (nameLower.includes('sent') || nameLower.includes('gesendet') || nameLower.includes('sent items')) type = 'sent';
-        else if (nameLower.includes('draft') || nameLower.includes('entwu')) type = 'drafts';
-        else if (nameLower.includes('trash') || nameLower.includes('papierkorb') || nameLower.includes('deleted') || nameLower.includes('gelöscht')) type = 'trash';
-        else if (nameLower.includes('spam') || nameLower.includes('junk')) type = 'spam';
-        else if (nameLower.includes('archive') || nameLower.includes('archiv')) type = 'archive';
-        folders.push({
-          name,
-          path: fullPath,
-          type,
-          // v6.10.0: verlässliches SPECIAL-USE-Signal getrennt vom (teils
-          // namensgeratenen) type — der Renderer stützt die Papierkorb-
-          // Semantik nur auf specialUse bzw. exakte Namen, nie auf Substrings.
-          specialUse: specialUseType(box),
-          delimiter: sep,
-          children: box.children ? parseFolders(box.children, fullPath) : []
-        });
-      }
-      return folders;
-    };
-
-    const folders = parseFolders(boxes);
-    return { success: true, folders };
+    // der Renderer stützt die Papierkorb-Semantik nur auf specialUse bzw.
+    // exakte Namen, nie auf Substrings (siehe imapClient.buildFolderTree).
+    return { success: true, folders: imapClient.buildFolderTree(list) };
   } catch (error) {
     console.error('IMAP Folders Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
 // ── Folder management (create / rename / delete) ─────────────────────────────
 
+function validFolderName(name) {
+  return typeof name === 'string' && name.trim().length > 0 && name.length <= 500;
+}
+
 ipcMain.handle('imap:createFolder', async (event, accountId, folderName) => {
   const account = getAccountById(accountId);
   if (!account) return { success: false, error: 'Konto nicht gefunden' };
-  let connection;
+  if (!validFolderName(folderName)) return { success: false, error: 'Ungültiger Ordnername' };
   try {
-    const config = getImapConfigForAccount(account);
-    connection = await imapSimple.connect(config);
-    await new Promise((resolve, reject) =>
-      connection.imap.addBox(folderName, (err) => err ? reject(err) : resolve())
-    );
+    await withImapAccount(account, (client) => client.mailboxCreate(folderName.trim()));
     return { success: true };
   } catch (e) {
     console.error('[IMAP] createFolder:', e.message);
-    return { success: false, error: e.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(e) };
   }
 });
 
+// Umbenennen: der Renderer schickt nur den neuen Namen — der Ordner bleibt
+// dabei, wo er ist (vorher landete «Kunden/Alt» → «Neu» auf oberster Ebene).
 ipcMain.handle('imap:renameFolder', async (event, accountId, oldName, newName) => {
   const account = getAccountById(accountId);
   if (!account) return { success: false, error: 'Konto nicht gefunden' };
-  let connection;
+  if (!validFolderName(oldName) || !validFolderName(newName)) return { success: false, error: 'Ungültiger Ordnername' };
   try {
-    const config = getImapConfigForAccount(account);
-    connection = await imapSimple.connect(config);
-    await new Promise((resolve, reject) =>
-      connection.imap.renameBox(oldName, newName, (err) => err ? reject(err) : resolve())
-    );
+    await withImapAccount(account, async (client) => {
+      const entry = (await client.list()).find((f) => f.path === oldName);
+      const leaf = newName.trim();
+      const target = entry?.parentPath && !leaf.includes(entry.delimiter)
+        ? `${entry.parentPath}${entry.delimiter}${leaf}`
+        : leaf;
+      await client.mailboxRename(oldName, target);
+    });
     return { success: true };
   } catch (e) {
     console.error('[IMAP] renameFolder:', e.message);
-    return { success: false, error: e.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(e) };
   }
 });
 
 ipcMain.handle('imap:deleteFolder', async (event, accountId, folderName) => {
   const account = getAccountById(accountId);
   if (!account) return { success: false, error: 'Konto nicht gefunden' };
-  let connection;
+  if (!validFolderName(folderName)) return { success: false, error: 'Ungültiger Ordnername' };
+  if (folderName.toUpperCase() === 'INBOX') return { success: false, error: 'Der Posteingang kann nicht gelöscht werden' };
   try {
-    const config = getImapConfigForAccount(account);
-    connection = await imapSimple.connect(config);
-    await new Promise((resolve, reject) =>
-      connection.imap.delBox(folderName, (err) => err ? reject(err) : resolve())
-    );
+    await withImapAccount(account, (client) => client.mailboxDelete(folderName));
     return { success: true };
   } catch (e) {
     console.error('[IMAP] deleteFolder:', e.message);
-    return { success: false, error: e.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(e) };
   }
 });
 
@@ -3367,82 +3018,63 @@ ipcMain.handle('graph:deleteFolder', async (event, accountId, folderId) => {
 });
 
 // Fetch emails from specific folder
-// v1.10.0: OAuth2 support
-// v2.3.1: Fixed to load ALL emails by default (limit = 0 means no limit)
+// v2.3.1: limit 0 = alle Mails
+// v9.0: sortiert weiter nach Eingangsdatum (in Archivordnern weicht die
+// UID-Reihenfolge davon ab), lädt aber nur noch für die angefragte Seite
+// Envelope und Struktur — vorher die Header des ganzen Ordners.
 ipcMain.handle('imap:fetchEmailsFromFolder', async (event, accountId, folder, options = {}) => {
   const account = getAccountById(accountId);
-  
   if (!account) {
     return { success: false, error: 'Konto nicht gefunden' };
   }
 
-  // v2.3.1: Changed default limit from 50 to 0 (0 = no limit, fetch all emails)
   const { limit = 0, offset = 0 } = options;
 
-  let connection;
   try {
-    const config = getImapConfigForAccount(account);
-    connection = await imapSimple.connect(config);
+    return await withImapAccount(account, async (client) => {
+      let lock;
+      try {
+        lock = await client.getMailboxLock(folder);
+      } catch (err) {
+        if (imapClient.isConnectionError(err)) throw err;
+        return { success: false, error: `Ordner "${folder}" konnte nicht geöffnet werden` };
+      }
+      try {
+        if (!client.mailbox?.exists) {
+          return { success: true, emails: [], folder, total: 0, hasMore: false };
+        }
+        const dated = await client.fetchAll('1:*', { uid: true, internalDate: true });
+        dated.sort((a, b) => new Date(b.internalDate || 0) - new Date(a.internalDate || 0));
+        const page = limit > 0 ? dated.slice(offset, offset + limit) : dated.slice(offset);
 
-    try {
-      await connection.openBox(folder);
-    } catch (err) {
-      return { success: false, error: `Ordner "${folder}" konnte nicht geöffnet werden` };
-    }
+        let messages = [];
+        if (page.length > 0) {
+          const range = page.length === dated.length ? '1:*' : page.map((m) => m.uid);
+          messages = await client.fetchAll(range, imapClient.LIST_FETCH_QUERY, { uid: true });
+          const order = new Map(page.map((m, i) => [m.uid, i]));
+          messages.sort((a, b) => order.get(a.uid) - order.get(b.uid));
+        }
 
-    const searchCriteria = ['ALL'];
-    const fetchOptions = {
-      bodies: ['HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)'],
-      markSeen: false,
-      struct: true
-    };
+        const emails = messages.map((msg) => {
+          const entry = imapListEntry(msg);
+          // v6.14.0: Singular bleibt für ältere Cache-Einträge erhalten
+          return { ...entry, hasAttachment: entry.hasAttachments };
+        });
 
-    const messages = await connection.search(searchCriteria, fetchOptions);
-
-    // Sort by date descending and apply pagination
-    messages.sort((a, b) => {
-      const dateA = new Date(a.attributes?.date || 0);
-      const dateB = new Date(b.attributes?.date || 0);
-      return dateB - dateA;
+        return {
+          success: true,
+          emails,
+          folder,
+          total: dated.length,
+          hasMore: limit > 0 ? (offset + limit < dated.length) : false
+        };
+      } finally {
+        lock.release();
+      }
     });
-
-    // v2.3.1: If limit is 0, return all messages; otherwise apply pagination
-    const paginatedMessages = limit > 0 ? messages.slice(offset, offset + limit) : messages.slice(offset);
-
-    const emails = paginatedMessages.map(msg => {
-      const header = msg.parts.find(p => p.which.includes('HEADER'));
-      const headerLines = header?.body || {};
-
-      return {
-        uid: msg.attributes.uid,
-        subject: (headerLines.subject || ['(Kein Betreff)'])[0],
-        from: (headerLines.from || ['Unbekannt'])[0],
-        to: (headerLines.to || [''])[0],
-        // v6.11.0: für Undo (imap:findAndMove sucht per Message-ID)
-        messageId: (headerLines['message-id'] || [null])[0],
-        date: msg.attributes.date || (headerLines.date || [new Date()])[0],
-        seen: msg.attributes.flags?.includes('\\Seen') || false,
-        // v6.14.0: einheitlicher Feldname (Plural) wie in den übrigen Fetches —
-        // Singular bleibt für ältere Cache-Einträge erhalten
-        hasAttachment: !!msg.attributes.struct?.find(p => p.disposition?.type === 'attachment'),
-        hasAttachments: !!msg.attributes.struct?.find(p => p.disposition?.type === 'attachment'),
-        preview: ''
-      };
-    });
-
-    return {
-      success: true,
-      emails,
-      folder,
-      total: messages.length,
-      // v2.3.1: hasMore is always false if limit is 0 (all loaded)
-      hasMore: limit > 0 ? (offset + limit < messages.length) : false
-    };
   } catch (error) {
     console.error('IMAP Fetch Folder Fehler:', error);
-    return { success: false, error: error.message };
-  } finally {
-    if (connection) try { await connection.end(); } catch (_) {}
+    return { success: false, error: imapClient.imapErrorMessage(error) };
   }
 });
 
@@ -3473,81 +3105,76 @@ ipcMain.handle('search:globalSearch', async (event, searchParams) => {
   }
 
   const searchTerm = query.toLowerCase().trim();
+  const searchQuery = imapClient.buildSearchQuery(searchTerm, filters);
 
-  // Perf: search all accounts in parallel (one IMAP connection per account)
+  // Perf: alle Konten parallel (eine eigene IMAP-Verbindung pro Konto)
   const accountResults = await Promise.all(searchableAccounts.map(async (account) => {
     const accountEmails = [];
+    if (!account?.imap?.host) return accountEmails; // Microsoft-Konten: keine IMAP-Suche
     try {
-      const config = getImapConfigForAccount(account);
-      const connection = await imapSimple.connect(config);
-
-      let foldersToSearch = folders.length > 0 ? folders : ['INBOX'];
-      if (folders.length === 0 || folders.includes('*')) {
-        try {
-          const boxes = await connection.getBoxes();
-          foldersToSearch = extractFolderPaths(boxes);
-        } catch (e) {
-          foldersToSearch = ['INBOX'];
-        }
-      }
-
-      for (const folder of foldersToSearch) {
-        try {
-          await connection.openBox(folder);
-          const searchCriteria = buildSearchCriteria(searchTerm, filters);
-          // '' enthält bereits die komplette Roh-Mail — HEADER/TEXT zusätzlich
-          // anzufordern würde denselben Inhalt bis zu 3x herunterladen.
-          const fetchOptions = {
-            bodies: [''],
-            markSeen: false,
-            struct: true
-          };
-          const messages = await connection.search(searchCriteria, fetchOptions);
-
-          // Perf: parse matching messages in parallel (limit 100 per folder)
-          const parsed = await Promise.all(
-            messages.slice(-100).map(async (message) => {
-              try {
-                const all = message.parts.find(p => p.which === '');
-                return { message, parsed: await simpleParser(all.body) };
-              } catch (e) {
-                return null;
-              }
-            })
-          );
-
-          for (const entry of parsed) {
-            if (!entry) continue;
-            const { message, parsed: p } = entry;
-            if (matchesFilters(p, message, filters, searchTerm)) {
-              const isUnread = !message.attributes.flags.includes('\\Seen');
-              accountEmails.push({
-                uid: message.attributes.uid,
-                accountId: account.id,
-                accountName: account.name,
-                folder,
-                subject: p.subject || '(Kein Betreff)',
-                from: p.from?.text || 'Unbekannt',
-                fromName: p.from?.value?.[0]?.name || p.from?.text?.split('<')[0]?.trim() || 'Unbekannt',
-                fromEmail: p.from?.value?.[0]?.address || '',
-                to: p.to?.text || '',
-                date: p.date || new Date(),
-                seen: !isUnread,
-                flagged: message.attributes.flags.includes('\\Flagged'),
-                hasAttachments: p.attachments && p.attachments.length > 0,
-                preview: p.text ? p.text.substring(0, 200).replace(/\n/g, ' ') + '...' : '',
-                matchedIn: getMatchedFields(p, searchTerm)
-              });
-            }
+      await withImapAccount(account, async (client) => {
+        let foldersToSearch = folders.length > 0 ? folders : ['INBOX'];
+        if (folders.length === 0 || folders.includes('*')) {
+          try {
+            foldersToSearch = imapClient.folderPaths(await client.list());
+          } catch (e) {
+            if (imapClient.isConnectionError(e)) throw e;
+            foldersToSearch = ['INBOX'];
           }
-        } catch (folderErr) {
-          console.log(`Could not search folder ${folder}:`, folderErr.message);
         }
-      }
 
-      await connection.end();
+        for (const folder of foldersToSearch) {
+          try {
+            await imapClient.withMailbox(client, folder, async (mailbox) => {
+              if (!mailbox?.exists) return;
+              const uids = (await client.search(searchQuery, { uid: true })) || [];
+              if (uids.length === 0) return;
+              // Nur die neuesten 100 Treffer laden (vorher: alle Treffer
+              // komplett, inkl. Anhängen). Für die Textsuche reichen die
+              // ersten 512 KB der Mail; Anhänge zeigt die BODYSTRUCTURE.
+              const newest = uids.sort((a, b) => a - b).slice(-100);
+              const messages = await client.fetchAll(newest, GLOBAL_SEARCH_FETCH_QUERY, { uid: true });
+
+              const parsed = await Promise.all(messages.map(async (message) => {
+                try {
+                  return { message, parsed: await simpleParser(message.source || Buffer.alloc(0)) };
+                } catch (e) {
+                  return null;
+                }
+              }));
+
+              for (const entry of parsed) {
+                if (!entry) continue;
+                const { message, parsed: p } = entry;
+                const hasAttachments = imapClient.hasAttachmentPart(message.bodyStructure);
+                if (!matchesFilters(p, { hasAttachments }, filters, searchTerm)) continue;
+                accountEmails.push({
+                  uid: message.uid,
+                  accountId: account.id,
+                  accountName: account.name,
+                  folder,
+                  subject: p.subject || '(Kein Betreff)',
+                  from: p.from?.text || 'Unbekannt',
+                  fromName: p.from?.value?.[0]?.name || p.from?.text?.split('<')[0]?.trim() || 'Unbekannt',
+                  fromEmail: p.from?.value?.[0]?.address || '',
+                  to: p.to?.text || '',
+                  date: p.date || message.internalDate || new Date(),
+                  seen: imapClient.hasFlag(message, '\\Seen'),
+                  flagged: imapClient.hasFlag(message, '\\Flagged'),
+                  hasAttachments,
+                  preview: p.text ? p.text.substring(0, 200).replace(/\n/g, ' ') + '...' : '',
+                  matchedIn: getMatchedFields(p, searchTerm)
+                });
+              }
+            });
+          } catch (folderErr) {
+            if (imapClient.isConnectionError(folderErr)) throw folderErr;
+            console.log(`Could not search folder ${folder}:`, imapClient.imapErrorMessage(folderErr));
+          }
+        }
+      }, { pooled: false });
     } catch (accountErr) {
-      console.error(`Search error for account ${account.name}:`, accountErr.message);
+      console.error(`Search error for account ${account.name}:`, imapClient.imapErrorMessage(accountErr));
     }
     return accountEmails;
   }));
@@ -3566,71 +3193,18 @@ ipcMain.handle('search:globalSearch', async (event, searchParams) => {
   };
 });
 
-// Helper: Extract all folder paths from IMAP boxes
-function extractFolderPaths(boxes, prefix = '') {
-  const paths = [];
-  for (const [name, box] of Object.entries(boxes)) {
-    const fullPath = prefix ? `${prefix}${box.delimiter || '/'}${name}` : name;
-    paths.push(fullPath);
-    if (box.children) {
-      paths.push(...extractFolderPaths(box.children, fullPath));
-    }
-  }
-  return paths;
-}
-
-// Helper: Build IMAP search criteria
-function buildSearchCriteria(searchTerm, filters) {
-  const criteria = [];
-  
-  // Text search - use OR for multiple fields
-  // Note: IMAP search is case-insensitive
-  if (searchTerm) {
-    criteria.push(['OR', 
-      ['OR', 
-        ['SUBJECT', searchTerm],
-        ['FROM', searchTerm]
-      ],
-      ['OR',
-        ['TO', searchTerm],
-        ['BODY', searchTerm]
-      ]
-    ]);
-  }
-  
-  // Date filters
-  if (filters.dateFrom) {
-    criteria.push(['SINCE', new Date(filters.dateFrom)]);
-  }
-  if (filters.dateTo) {
-    criteria.push(['BEFORE', new Date(filters.dateTo)]);
-  }
-  
-  // Read/Unread filter
-  if (filters.unreadOnly === true) {
-    criteria.push('UNSEEN');
-  }
-  
-  // Flagged filter
-  if (filters.flaggedOnly === true) {
-    criteria.push('FLAGGED');
-  }
-  
-  // Has attachments - Note: Not all IMAP servers support this
-  // We'll filter in memory instead
-  
-  return criteria.length > 0 ? criteria : ['ALL'];
-}
+const GLOBAL_SEARCH_FETCH_QUERY = Object.freeze({
+  uid: true, flags: true, internalDate: true, bodyStructure: true,
+  source: { maxLength: 512 * 1024 }
+});
 
 // Helper: Check if email matches filters (in-memory filtering)
-function matchesFilters(parsed, message, filters, searchTerm) {
-  // Check attachments filter
-  if (filters.hasAttachments === true) {
-    if (!parsed.attachments || parsed.attachments.length === 0) {
-      return false;
-    }
+// meta.hasAttachments kommt aus der BODYSTRUCTURE (der Quelltext ist gekürzt).
+function matchesFilters(parsed, meta, filters, searchTerm) {
+  if (filters.hasAttachments === true && !meta.hasAttachments) {
+    return false;
   }
-  
+
   // Additional text matching for better precision
   const subject = (parsed.subject || '').toLowerCase();
   const from = (parsed.from?.text || '').toLowerCase();
@@ -4855,23 +4429,20 @@ function getRules() {
 // IMAP-Aktion ausführen. Liefert { removed: bool, seen?: bool } — removed
 // bedeutet, die Mail soll aus dem zurückgegebenen Listen-Array entfernt werden
 // (verschoben oder gelöscht).
-async function applyImapRuleAction(connection, account, folder, email, action) {
+async function applyImapRuleAction(client, account, folder, email, action) {
   try {
+    const uid = String(imapClient.toUid(email.uid));
     if (action.type === 'markRead') {
-      await new Promise((resolve, reject) => {
-        connection.imap.addFlags(email.uid, '\\Seen', (err) => err ? reject(err) : resolve());
-      });
+      await client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
       return { seen: true };
     }
     if (action.type === 'delete') {
-      await new Promise((resolve, reject) => {
-        connection.imap.addFlags(email.uid, '\\Deleted', (err) => err ? reject(err) : resolve());
-      });
-      try { await new Promise((resolve) => connection.imap.expunge(() => resolve())); } catch (_) {}
+      // v9.0: UID EXPUNGE — nur diese Mail
+      await client.messageDelete(uid, { uid: true });
       return { removed: true };
     }
     if (action.type === 'moveToFolder' && action.folder && action.folder !== folder) {
-      await connection.moveMessage(email.uid, action.folder);
+      await client.messageMove(uid, action.folder, { uid: true });
       return { removed: true };
     }
     if (action.type === 'snoozeHours' && action.hours > 0) {
@@ -5046,39 +4617,28 @@ ipcMain.handle('rules:applyNow', async (event, accountId, folder = 'INBOX') => {
   }
 
   // IMAP
-  let connection;
-  let usedPool = false;
   try {
-    try { connection = await getPooledImapConnection(account); usedPool = true; }
-    catch (_) { connection = await imapSimple.connect(getImapConfigForAccount(account)); }
-    await connection.openBox(folder);
-    const messages = await connection.search(['ALL'], {
-      bodies: ['HEADER.FIELDS (FROM TO CC SUBJECT)'],
-      markSeen: false, struct: false
-    });
-    const emails = messages.map(msg => {
-      const header = msg.parts.find(p => p.which.includes('HEADER'));
-      const h = header?.body || {};
-      return {
-        uid: msg.attributes.uid,
-        subject: (h.subject || [''])[0],
-        from: (h.from || [''])[0],
-        to: (h.to || [''])[0],
-        cc: (h.cc || [''])[0],
-        seen: msg.attributes.flags.includes('\\Seen')
-      };
-    });
-    const before = emails.length;
-    const after = await runRulesOnFetchedEmails(account, folder, emails, 'imap', connection, { force: true });
-    return { success: true, total: before, applied: before - after.length };
+    return await withImapAccount(account, (client) => imapClient.withMailbox(client, folder, async (mailbox) => {
+      const messages = mailbox?.exists
+        ? await client.fetchAll('1:*', { uid: true, flags: true, envelope: true })
+        : [];
+      const emails = messages.map((msg) => {
+        const env = msg.envelope || {};
+        return {
+          uid: msg.uid,
+          subject: env.subject || '',
+          from: imapClient.formatAddress(env.from?.[0]),
+          to: imapClient.formatAddressList(env.to),
+          cc: imapClient.formatAddressList(env.cc),
+          seen: imapClient.hasFlag(msg, '\\Seen')
+        };
+      });
+      const before = emails.length;
+      const after = await runRulesOnFetchedEmails(account, folder, emails, 'imap', client, { force: true });
+      return { success: true, total: before, applied: before - after.length };
+    }));
   } catch (e) {
-    if (usedPool) releaseImapConnection(accountId, true, connection);
-    return { success: false, error: e.message };
-  } finally {
-    if (connection) {
-      if (usedPool) releaseImapConnection(accountId, false, connection);
-      else try { await connection.end(); } catch (_) {}
-    }
+    return { success: false, error: imapClient.imapErrorMessage(e) };
   }
 });
 
