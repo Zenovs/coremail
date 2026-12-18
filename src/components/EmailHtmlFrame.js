@@ -1,6 +1,15 @@
 import React, { useRef, useCallback, useState, useMemo, useEffect } from 'react';
 import DOMPurify from 'dompurify';
 
+// Eigene Instanz — Hooks hier beeinflussen den zentralen Sanitizer nicht
+const purifier = DOMPurify(window);
+
+const TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+// http(s)://… und protokoll-relative //host/… (Windows: sonst UNC/SMB-Zugriff)
+const REMOTE_URL = /^\s*(?:https?:)?\/\//i;
+const REMOTE_CSS_URL = /url\(\s*['"]?\s*(?:https?:)?\/\//i;
+const SAFE_LINK = /^\s*(?:https?:|mailto:|tel:)/i;
+
 /**
  * Renders email HTML content in an isolated iframe so that any CSS
  * contained in the email (e.g. <style> tags, body rules) cannot leak
@@ -11,6 +20,10 @@ import DOMPurify from 'dompurify';
  * - Externe http(s)-Bilder werden per default geblockt (Tracking-Schutz),
  *   data:-Bilder (eingebettete Anhänge) bleiben erhalten.
  * - Sandbox-Iframe blockt Skripte und Forms zusätzlich.
+ * - v9.0: CSP im iframe-Dokument (default-src 'none'): blockt externe Inhalte
+ *   unabhängig vom Element (video poster, background=, @import, Fonts …) —
+ *   die Regex-Ersetzung unten zählt nur noch für den Hinweis-Banner.
+ * - v9.0: Links zeigen ihr echtes Ziel als Tooltip (Schutz vor Link-Spoofing).
  */
 function EmailHtmlFrame({ html, fontFamily }) {
   const iframeRef = useRef(null);
@@ -36,53 +49,62 @@ function EmailHtmlFrame({ html, fontFamily }) {
 
     let blockedCount = 0;
 
-    DOMPurify.removeAllHooks();
-    DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
-      // Tracking-Schutz auch für CSS: background:url(http://tracker) & Co. umgingen
-      // bisher den Bildblocker und bestätigten dem Absender das Öffnen der Mail.
-      if (data.attrName === 'style' && !imagesAllowed && data.attrValue) {
-        if (/url\(\s*['"]?\s*https?:/i.test(data.attrValue)) {
+    purifier.removeAllHooks();
+    purifier.addHook('uponSanitizeAttribute', (node, data) => {
+      if (imagesAllowed || !data.attrValue) return; // User hat externe Bilder freigegeben
+      // Tracking-Schutz auch für CSS: background:url(http://tracker) & Co.
+      if (data.attrName === 'style') {
+        if (REMOTE_CSS_URL.test(data.attrValue)) {
           blockedCount++;
-          data.attrValue = data.attrValue.replace(/url\(\s*['"]?\s*https?:[^)]*\)/gi, 'none');
+          data.attrValue = data.attrValue.replace(/url\([^)]*\)/gi, 'none');
         }
         return;
       }
-      if (data.attrName !== 'src') return;
-      if (node.tagName !== 'IMG') return;
-      const v = (data.attrValue || '').trim().toLowerCase();
-      // data:- und cid:-Bilder erlauben (eingebettete Anhänge)
-      if (v.startsWith('data:image/') || v.startsWith('cid:')) return;
-      if (v.startsWith('http://') || v.startsWith('https://')) {
-        if (imagesAllowed) return; // User hat externe Bilder freigegeben
-        blockedCount++;
+      if (!['src', 'background', 'poster'].includes(data.attrName)) return;
+      if (!REMOTE_URL.test(data.attrValue)) return; // data:-Bilder (eingebettete Anhänge) bleiben
+      blockedCount++;
+      if (node.tagName === 'IMG' && data.attrName === 'src') {
         // 1×1 transparent gif als Platzhalter
         node.setAttribute('data-blocked-src', data.attrValue);
-        data.attrValue = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+        data.attrValue = TRANSPARENT_PIXEL;
+      } else {
+        data.keepAttr = false;
       }
     });
     // <style>-Blöcke mit externem url()/@import ebenfalls entschärfen
-    DOMPurify.addHook('uponSanitizeElement', (node) => {
-      if (node.nodeName === 'STYLE' && !imagesAllowed && node.textContent && /url\(\s*['"]?\s*https?:|@import/i.test(node.textContent)) {
+    purifier.addHook('uponSanitizeElement', (node) => {
+      if (node.nodeName === 'STYLE' && !imagesAllowed && node.textContent && (REMOTE_CSS_URL.test(node.textContent) || /@import/i.test(node.textContent))) {
+        blockedCount++;
         node.textContent = node.textContent
-          .replace(/url\(\s*['"]?\s*https?:[^)]*\)/gi, 'none')
-          .replace(/@import[^;]+;/gi, '');
+          .replace(/url\([^)]*\)/gi, 'none')
+          .replace(/@import[^;]*;?/gi, '');
+      }
+    });
+    // Link-Spoofing: echtes Ziel beim Überfahren zeigen (überschreibt Absender-title)
+    purifier.addHook('afterSanitizeAttributes', (node) => {
+      if ((node.tagName === 'A' || node.tagName === 'AREA') && node.hasAttribute('href')) {
+        const href = node.getAttribute('href');
+        if (SAFE_LINK.test(href)) node.setAttribute('title', href.trim());
       }
     });
 
-    const clean = DOMPurify.sanitize(html, {
+    const clean = purifier.sanitize(html, {
       WHOLE_DOCUMENT: false,
       ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|cid|data):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
       FORBID_TAGS: ['script', 'object', 'embed', 'base', 'form', 'input', 'button', 'textarea'],
       FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onmouseenter', 'srcset'],
       ADD_ATTR: ['target', 'data-blocked-src']
     });
-    DOMPurify.removeAllHooks();
+    purifier.removeAllHooks();
     return { sanitized: clean, blockedImageCount: blockedCount };
   }, [html, imagesAllowed]);
 
   const srcDoc = `<!DOCTYPE html>
 <html>
 <head>
+<meta http-equiv="Content-Security-Policy" content="${imagesAllowed
+  ? "default-src 'none'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data: https:"
+  : "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:"}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -124,7 +146,8 @@ function EmailHtmlFrame({ html, fontFamily }) {
         // Event-Delegation statt once:true — sonst navigierte ein zweiter Klick
         // auf denselben Link ungehindert im iframe (Tracking/IP-Leak).
         body.addEventListener('click', (e) => {
-          const link = e.target?.closest?.('a[href]');
+          // area: Image-Maps navigierten sonst das iframe selbst
+          const link = e.target?.closest?.('a[href], area[href]');
           if (!link) return;
           e.preventDefault();
           const href = link.getAttribute('href');
@@ -139,7 +162,7 @@ function EmailHtmlFrame({ html, fontFamily }) {
         // Kontextmenü-Events an Electron weiterleiten
         body.addEventListener('contextmenu', (e) => {
           const selection = doc.getSelection()?.toString() || null;
-          const linkEl = e.target.closest('a[href]');
+          const linkEl = e.target.closest('a[href], area[href]');
           const customEvent = new CustomEvent('contextmenu', {
             bubbles: true, cancelable: true,
             detail: {

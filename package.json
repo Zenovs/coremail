@@ -198,7 +198,7 @@
     "@carbon/icons-react": "^11.69.0",
     "autoprefixer": "^10.4.17",
     "concurrently": "^8.2.2",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "electron": "^41.10.7",
     "electron-builder": "^26.15.3",
     "postcss": "^8.4.35",

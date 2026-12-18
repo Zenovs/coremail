@@ -12,6 +12,7 @@ import { useTheme, SheetTheme, SHEET_COLORS } from '../context/ThemeContext';
 import { useAccounts, useAccountStats } from '../context/AccountContext';
 import { useSearch } from '../context/SearchContext';
 import MailApi from '../services/MailApi';
+import { originalBodyHtml } from '../utils/quoteBuilder';
 import EmailHtmlFrame from '../components/EmailHtmlFrame';
 import SnoozeMenu from '../components/SnoozeMenu';
 import EmailTagInput from '../components/EmailTagInput';
@@ -2436,7 +2437,9 @@ function InboxSplitView({ onFullView, onNavigate, onForward }) {
       ? accounts.find(a => a.id === selectedEmail.__accId)
       : accounts.find(a => a.id === activeAccountId);
     const replyBodyHtml = replyEditorRef.current.innerHTML || '';
-    const originalHtml = selectedEmail.html || `<p>${(selectedEmail.text || '').replace(/\n/g, '<br>')}</p>`;
+    // v9.0: Original wie im Compose-Editor aufbauen — HTML gefiltert, Text
+    // escaped (vorher ging das rohe Mail-HTML bzw. unescapter Text hinaus)
+    const originalHtml = selectedEmail.html ? originalBodyHtml(selectedEmail) : `<p>${originalBodyHtml(selectedEmail)}</p>`;
     const fullHtml = `${replyBodyHtml}<br><br><blockquote style="border-left:3px solid #555;padding-left:1em;color:#888;margin:0 0 0 0.5em">${originalHtml}</blockquote>`;
 
     const emailData = {

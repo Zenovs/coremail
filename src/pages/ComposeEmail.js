@@ -5,7 +5,9 @@ import EscapeCloser from '../components/EscapeCloser';
 import EmailTagInput from '../components/EmailTagInput';
 import UrlPromptDialog from '../components/UrlPromptDialog';
 import MailApi from '../services/MailApi';
-import { sanitizeEmailHtml } from '../utils/sanitizeHtml';
+import { sanitizeEmailHtml, restoreRemoteContent, toEditorHtml, remoteContentAllowed } from '../utils/sanitizeHtml';
+import { textToHtml, originalBodyHtml, forwardHeaderHtml } from '../utils/quoteBuilder';
+import EmailHtmlFrame from '../components/EmailHtmlFrame';
 import {
   TextBold, TextItalic, TextUnderline, TextStrikethrough,
   ListNumbered, ListBulleted,
@@ -227,7 +229,7 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
           const draft = JSON.parse(saved);
           if (draft.to?.length) setToTags(draft.to);
           if (draft.subject) setForm(f => ({ ...f, subject: draft.subject }));
-          if (draft.html && editorRef.current) editorRef.current.innerHTML = draft.html;
+          if (draft.html && editorRef.current) editorRef.current.innerHTML = toEditorHtml(draft.html, { blockRemote: !remoteContentAllowed() });
         }
       } catch (_) {}
     }
@@ -262,22 +264,22 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
   // Antwort-Zitat / Weiterleitung in Editor einfügen
   useEffect(() => {
     if (editorRef.current && replyTo) {
-      // Sicherheit: Mail-HTML wird hier in einen live contentEditable eingefügt
-      // (nicht sandboxed) — ohne Sanitizing würde `<img onerror>` beim Antworten
-      // Renderer-Code mit vollem electronAPI-Zugriff ausführen.
-      const quoted = replyTo.html
-        ? sanitizeEmailHtml(replyTo.html)
-        : (replyTo.text || '').replace(/\n/g, '<br>');
+      // Sicherheit: Alles aus der Mail landet in einem live contentEditable im
+      // Haupt-Renderer (nicht sandboxed). v9.0: auch Betreff/Absender/Text-Body
+      // und der KI-Vorschlag werden escaped — vorher führte ein Betreff wie
+      // `<img src=x onerror=…>` beim Weiterleiten Code mit electronAPI-Zugriff aus.
+      // Externe Bilder im Zitat werden bis zum Senden geparkt (Tracking-Schutz).
+      const quoted = originalBodyHtml(replyTo, { blockRemote: !remoteContentAllowed() });
       // v6.6.0: Smart-Compose-Vorschlag, falls vorhanden, oben einfügen
       const aiPrefix = composeData?.aiDraft
-        ? `<div>${composeData.aiDraft.replace(/\n/g, '<br>')}</div><br>`
+        ? `<div>${textToHtml(composeData.aiDraft)}</div><br>`
         : '<p></p><br>';
       // v6.7.5: Zitierte Mail in weißen Container wrappen — HTML-Mails
       // erwarten weißen Hintergrund, Text-Mails wären auf dem dunklen
       // Editor-Background unleserlich (weiße Text-Farbe vom dark-theme erbt).
       const quoteWrapStyle = 'background:#ffffff;color:#222;padding:12px 16px;border-radius:6px;margin-top:8px;font-family:sans-serif;';
       if (isForward) {
-        const header = `<div style="${quoteWrapStyle}font-size:13px;border-left:3px solid #06b6d4;"><p style="margin:0 0 8px 0"><strong>Weitergeleitete Nachricht</strong><br>Von: ${replyTo.from || ''}<br>An: ${replyTo.to || ''}<br>Datum: ${replyTo.date ? new Date(replyTo.date).toLocaleString('de-DE') : ''}<br>Betreff: ${replyTo.subject || ''}</p><div>${quoted}</div></div>`;
+        const header = `<div style="${quoteWrapStyle}font-size:13px;border-left:3px solid #06b6d4;">${forwardHeaderHtml(replyTo)}<div>${quoted}</div></div>`;
         editorRef.current.innerHTML = `${aiPrefix}<hr>${header}`;
       } else {
         editorRef.current.innerHTML =
@@ -293,8 +295,7 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
   useEffect(() => {
     const body = composeData?.mailto?.body;
     if (!editorRef.current || replyTo || !body) return;
-    const safe = body.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    editorRef.current.innerHTML = '<div>' + safe.replace(/\r?\n/g, '<br>') + '</div>';
+    editorRef.current.innerHTML = '<div>' + textToHtml(body) + '</div>';
   }, []); // eslint-disable-line
 
   // Beim Weiterleiten: Originalanhänge übernehmen (nur einmal beim Mount)
@@ -347,12 +348,12 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
       if (!existingSig) {
         const el = document.createElement('div');
         el.setAttribute('data-coremail-sig', '1');
-        el.innerHTML = `<hr style="margin:20px 0;border:none;border-top:1px solid #ddd">${currentSignature.html}`;
+        el.innerHTML = `<hr style="margin:20px 0;border:none;border-top:1px solid #ddd">${sanitizeEmailHtml(currentSignature.html)}`;
         editorRef.current.appendChild(el);
         sigInsertedRef.current = true;
       } else {
         // Update content when account changes
-        existingSig.innerHTML = `<hr style="margin:20px 0;border:none;border-top:1px solid #ddd">${currentSignature.html}`;
+        existingSig.innerHTML = `<hr style="margin:20px 0;border:none;border-top:1px solid #ddd">${sanitizeEmailHtml(currentSignature.html)}`;
       }
     } else if (!useSignature && existingSig) {
       existingSig.remove();
@@ -367,7 +368,8 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
     // Capture current HTML before any state change
     let currentHtml = htmlSource;
     if (editorMode === 'richtext' && editorRef.current) {
-      currentHtml = editorRef.current.innerHTML;
+      // Geparkte externe Bilder im HTML-Quelltext wieder mit echter Adresse zeigen
+      currentHtml = restoreRemoteContent(editorRef.current.innerHTML);
       setHtmlSource(currentHtml);
     }
 
@@ -377,14 +379,16 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
     // Schedule restore AFTER React re-renders and attaches the ref.
     if (mode === 'richtext') {
       setTimeout(() => {
-        if (editorRef.current) editorRef.current.innerHTML = currentHtml;
+        // Selbst getipptes HTML geht in den live-DOM → filtern wie Fremd-HTML
+        if (editorRef.current) editorRef.current.innerHTML = toEditorHtml(currentHtml, { blockRemote: !remoteContentAllowed() });
       }, 50);
     }
   };
 
   const getEditorHtml = useCallback(() => {
     if (editorMode === 'html') return htmlSource;
-    return editorRef.current?.innerHTML || '';
+    // Vor dem Senden: im Editor geparkte externe Bilder wiederherstellen
+    return restoreRemoteContent(editorRef.current?.innerHTML || '');
   }, [editorMode, htmlSource]);
 
   const getEditorText = useCallback(() => {
@@ -395,7 +399,7 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
   const getPreviewHtml = useCallback(() => {
     let html = getEditorHtml();
     if (useSignature && hasSignature) {
-      html += `<hr style="margin:20px 0;border:none;border-top:1px solid #ddd"><div>${currentSignature.html}</div>`;
+      html += `<hr style="margin:20px 0;border:none;border-top:1px solid #ddd"><div>${sanitizeEmailHtml(currentSignature.html)}</div>`;
     }
     return html;
   }, [getEditorHtml, useSignature, hasSignature, currentSignature]);
@@ -456,7 +460,7 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
     if (editorMode === 'html') {
       setHtmlSource(safe);
     } else if (editorRef.current) {
-      editorRef.current.innerHTML = safe;
+      editorRef.current.innerHTML = toEditorHtml(safe, { blockRemote: !remoteContentAllowed() });
       editorRef.current.focus();
       setHtmlSource(safe);
     }
@@ -974,7 +978,9 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
                   contentEditable
                   suppressContentEditableWarning
                   className="w-full min-h-64 p-4 bg-white text-gray-900 focus:outline-none"
-                  style={{ fontSize: '14px', lineHeight: '1.6' }}
+                  // contain: paint — position:fixed aus einem zitierten Mail-Style
+                  // bleibt im Editor gefangen und kann die App nicht überdecken
+                  style={{ fontSize: '14px', lineHeight: '1.6', contain: 'paint' }}
                   onKeyDown={e => {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       // Standardverhalten: neuer <p>-Block statt <br>
@@ -995,10 +1001,9 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
 
               {editorMode === 'preview' && (
                 <div className="p-4 bg-white" style={{ minHeight: '320px', maxHeight: '480px', overflowY: 'auto' }}>
-                  <div
-                    className="text-gray-800 text-sm"
-                    dangerouslySetInnerHTML={{ __html: sanitizeEmailHtml(getPreviewHtml()) }}
-                  />
+                  {/* v9.0: Vorschau im Sandbox-iframe — CSS und externe Inhalte
+                      bleiben isoliert, wie bei der Mail-Anzeige */}
+                  <EmailHtmlFrame html={getPreviewHtml()} />
                 </div>
               )}
             </div>
@@ -1137,7 +1142,7 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
                 <div>
                   <p className={`text-xs ${c.textSecondary} mb-2`}>Vorschau:</p>
                   <div className="bg-white rounded-lg p-3 max-h-40 overflow-y-auto">
-                    <div className="text-gray-800 text-sm" dangerouslySetInnerHTML={{ __html: customHtmlPaste }} />
+                    <EmailHtmlFrame html={customHtmlPaste} />
                   </div>
                 </div>
               )}

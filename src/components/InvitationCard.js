@@ -14,6 +14,10 @@ import {
 } from '@carbon/icons-react';
 import { useTheme } from '../context/ThemeContext';
 
+const meetingHost = (url) => {
+  try { return new URL(url).hostname; } catch { return ''; }
+};
+
 const WEEKDAYS = ['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'];
 
 // Ganztagestermine kommen als reines Datum (YYYY-MM-DD) — ohne Zeitzonen-Shift
@@ -202,11 +206,16 @@ export default function InvitationCard({ invitation, account, icsAttachment, onS
           {invitation.meetingUrl && (
             <div className="flex items-start gap-2">
               <Earth size={16} className={`mt-0.5 flex-shrink-0 ${c.textSecondary}`} />
+              {/* v9.0: Zieladresse sichtbar machen — die URL stammt aus der
+                  Einladung und kann auf eine beliebige Seite zeigen */}
               <button
                 onClick={() => window.electronAPI.openExternal(invitation.meetingUrl)}
                 className={`${c.accent} hover:underline text-left break-all`}
+                title={invitation.meetingUrl}
               >
-                Online teilnehmen
+                Online teilnehmen{meetingHost(invitation.meetingUrl) && (
+                  <span className={c.textSecondary}> ({meetingHost(invitation.meetingUrl)})</span>
+                )}
               </button>
             </div>
           )}

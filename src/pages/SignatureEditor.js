@@ -3,6 +3,8 @@ import { useTheme } from '../context/ThemeContext';
 import { useAccounts } from '../context/AccountContext';
 import { Edit, Portfolio, PenFountain, Checkmark, Link, Image, TrashCan, Email, Add, Star, StarFilled, Information } from '@carbon/icons-react';
 import UrlPromptDialog from '../components/UrlPromptDialog';
+import { sanitizeEmailHtml } from '../utils/sanitizeHtml';
+import { escapeHtml } from '../utils/quoteBuilder';
 
 // Datenformat:
 //   signatures[accountId] = {
@@ -210,10 +212,11 @@ function SignatureEditor() {
   const handleHtmlCodeChange = (e) => {
     if (!activeItem) return;
     const html = e.target.value;
-    const tmp = document.createElement('div');
+    // <template> parst inert — ein <div> hätte <img onerror> sofort ausgeführt
+    const tmp = document.createElement('template');
     tmp.innerHTML = html;
-    updateActiveItem({ html, text: tmp.innerText });
-    if (editorRef.current) editorRef.current.innerHTML = html;
+    updateActiveItem({ html, text: tmp.content.textContent });
+    if (editorRef.current) editorRef.current.innerHTML = sanitizeEmailHtml(html);
   };
 
   const switchMode = (mode) => {
@@ -264,7 +267,8 @@ function SignatureEditor() {
   useEffect(() => {
     if (editorRef.current && activeItem) {
       if (editorRef.current.innerHTML !== activeItem.html) {
-        editorRef.current.innerHTML = activeItem.html || '';
+        // v9.0: gefiltert — Signaturen können aus einem Profil-Import stammen
+        editorRef.current.innerHTML = sanitizeEmailHtml(activeItem.html || '');
       }
     }
   }, [activeSignatureId, editorMode]); // eslint-disable-line
@@ -275,14 +279,14 @@ function SignatureEditor() {
   const templates = [
     {
       name: 'Einfach', desc: 'MfG + Name', Icon: Edit,
-      getHtml: (acc) => `<p>Mit freundlichen Grüßen</p><p><strong>${acc.name}</strong></p>`,
+      getHtml: (acc) => `<p>Mit freundlichen Grüßen</p><p><strong>${escapeHtml(acc.name)}</strong></p>`,
       getText: (acc) => `Mit freundlichen Grüßen\n${acc.name}`
     },
     {
       name: 'Professionell', desc: 'Name + E-Mail + Trennlinie', Icon: Portfolio,
       getHtml: (acc) => {
         const email = acc.smtp?.fromEmail || acc.smtp?.username || '';
-        return `<p style="border-top: 1px solid #ccc; padding-top: 12px; margin-top: 12px;">Mit freundlichen Grüßen</p><p><strong>${acc.name}</strong></p><p style="color: #666; font-size: 12px;">E-Mail: <a href="mailto:${email}">${email}</a></p>`;
+        return `<p style="border-top: 1px solid #ccc; padding-top: 12px; margin-top: 12px;">Mit freundlichen Grüßen</p><p><strong>${escapeHtml(acc.name)}</strong></p><p style="color: #666; font-size: 12px;">E-Mail: <a href="mailto:${escapeHtml(email)}">${escapeHtml(email)}</a></p>`;
       },
       getText: (acc) => {
         const email = acc.smtp?.fromEmail || acc.smtp?.username || '';
@@ -291,14 +295,14 @@ function SignatureEditor() {
     },
     {
       name: 'Minimal', desc: 'Nur Name', Icon: Edit,
-      getHtml: (acc) => `<p style="color: #666;">— ${acc.name}</p>`,
+      getHtml: (acc) => `<p style="color: #666;">— ${escapeHtml(acc.name)}</p>`,
       getText: (acc) => `— ${acc.name}`
     },
     {
       name: 'Modern', desc: 'Mit Kontakt-Block', Icon: PenFountain,
       getHtml: (acc) => {
         const email = acc.smtp?.fromEmail || acc.smtp?.username || '';
-        return `<div style="font-family: Arial, sans-serif;"><p style="margin: 0; font-size: 14px;"><strong>${acc.name}</strong></p><p style="margin: 4px 0; font-size: 12px; color: #666;">${email}</p></div>`;
+        return `<div style="font-family: Arial, sans-serif;"><p style="margin: 0; font-size: 14px;"><strong>${escapeHtml(acc.name)}</strong></p><p style="margin: 4px 0; font-size: 12px; color: #666;">${escapeHtml(email)}</p></div>`;
       },
       getText: (acc) => {
         const email = acc.smtp?.fromEmail || acc.smtp?.username || '';
@@ -321,7 +325,7 @@ function SignatureEditor() {
     const html = template.getHtml(selectedAccount);
     const text = template.getText(selectedAccount);
     updateActiveItem({ html, text });
-    if (editorRef.current) editorRef.current.innerHTML = html;
+    if (editorRef.current) editorRef.current.innerHTML = sanitizeEmailHtml(html);
   };
 
   return (
@@ -536,7 +540,7 @@ function SignatureEditor() {
                       <option value="5">Groß</option>
                       <option value="7">Sehr groß</option>
                     </select>
-                    <input type="color" onChange={(e) => applyFormat('foreColor', e.target.value)} className="w-8 h-8 rounded cursor-pointer" title="Textfarbe" defaultValue="#ffffff" />
+                    <input type="color" onChange={(e) => applyFormat('foreColor', e.target.value)} className="w-8 h-8 rounded cursor-pointer" title="Textfarbe" defaultValue="#000000" />
                     <div className={`w-px h-6 ${c.bgTertiary} self-center mx-1`} />
                     <button onClick={() => setShowPlaceholderHelp(!showPlaceholderHelp)} className={`px-2 py-1 ${c.hover} rounded ${c.textSecondary} text-sm`} title="Platzhalter">{'{...}'}</button>
                   </div>
@@ -558,12 +562,14 @@ function SignatureEditor() {
                     </div>
                   )}
 
+                  {/* v8.3.3: Schreibfläche immer weiss mit dunkler Schrift (wie der
+                      Mail-Editor) — vorher erzwungene weisse Schrift war im hellen
+                      Theme auf weissem Grund unsichtbar. */}
                   <div
                     ref={editorRef}
                     contentEditable
                     onInput={updateContentFromEditor}
-                    className={`min-h-[200px] p-4 ${c.input} border ${c.border} ${showPlaceholderHelp ? '' : 'border-t-0'} rounded-b-lg focus:outline-none focus:ring-2 focus:ring-accent`}
-                    style={{ color: 'white' }}
+                    className={`min-h-[200px] p-4 bg-white text-gray-900 border ${c.border} ${showPlaceholderHelp ? '' : 'border-t-0'} rounded-b-lg focus:outline-none focus:ring-2 focus:ring-accent`}
                   />
                 </>
               )}
@@ -571,7 +577,7 @@ function SignatureEditor() {
               {editorMode === 'preview' && (
                 <div className="p-6 bg-white rounded-lg min-h-[200px]">
                   <p className="text-gray-500 text-sm mb-4">--- Vorschau ---</p>
-                  <div className="text-gray-800" dangerouslySetInnerHTML={{ __html: activeItem.html || '<em>Keine Inhalte</em>' }} />
+                  <div className="text-gray-800" dangerouslySetInnerHTML={{ __html: sanitizeEmailHtml(activeItem.html) || '<em>Keine Inhalte</em>' }} />
                 </div>
               )}
             </div>
