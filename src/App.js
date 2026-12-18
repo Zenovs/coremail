@@ -279,10 +279,18 @@ function AppContent() {
     setCurrentView('emailView');
   }, [setActiveAccountId]);
 
+  // v8.3.2: «Neue E-Mail» (Button / Taste N) startet immer leer. Wer eine
+  // Antwort über die Seitenleiste verliess, behielt sonst deren composeData —
+  // die nächste «Neue E-Mail» öffnete dann wieder diese Antwort.
+  const navigateFromInbox = (view) => {
+    if (view === 'compose') setComposeData(null);
+    setCurrentView(view);
+  };
+
   const renderContent = () => {
     switch (currentView) {
       case 'inbox':
-        return <InboxSplitView onFullView={handleFullView} onNavigate={setCurrentView} onForward={handleForward} />;
+        return <InboxSplitView onFullView={handleFullView} onNavigate={navigateFromInbox} onForward={handleForward} />;
       case 'compose':
         return (
           <ComposeEmail
@@ -323,7 +331,7 @@ function AppContent() {
           />
         );
       default:
-        return <InboxSplitView onFullView={handleFullView} onNavigate={setCurrentView} onForward={handleForward} />;
+        return <InboxSplitView onFullView={handleFullView} onNavigate={navigateFromInbox} onForward={handleForward} />;
     }
   };
 

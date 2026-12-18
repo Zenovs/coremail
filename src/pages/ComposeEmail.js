@@ -191,6 +191,8 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
   const [undoCountdown, setUndoCountdown] = useState(null);
   const undoTimerRef = useRef(null);
   const undoCancelledRef = useRef(false);
+  // v8.3.2: gesetzt, sobald die Mail versendet/geplant ist — stoppt das Autosave
+  const sentRef = useRef(false);
   // Draft autosave key — unique per new compose vs. reply/forward
   const draftKey = replyTo ? null : 'composeDraft';
 
@@ -239,6 +241,10 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
   useEffect(() => {
     if (!draftKey) return;
     const id = setInterval(() => {
+      // Nach dem Versand nicht mehr speichern: sonst schreibt ein Tick in den
+      // 2 s «Gesendet!» die eben versendete Mail zurück in den Draft, und die
+      // nächste «Neue E-Mail» startet mit ihrem Inhalt.
+      if (sentRef.current) return;
       try {
         const html = editorMode === 'richtext' ? editorRef.current?.innerHTML : htmlSource;
         localStorage.setItem(draftKey, JSON.stringify({ to: toTags, subject: form.subject, html }));
@@ -504,6 +510,14 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
 
   const getTotalSize = () => attachments.reduce((s, a) => s + a.size, 0);
 
+  // Versand/Planung erfolgreich: Draft löschen, Autosave stoppen, nach 2 s zurück.
+  const finishSent = () => {
+    sentRef.current = true;
+    if (draftKey) localStorage.removeItem(draftKey);
+    setSuccess(true);
+    setTimeout(() => onBack(), 2000);
+  };
+
   // ── Undo Send ────────────────────────────────────────────────────────────────
   const cancelSend = () => {
     undoCancelledRef.current = true;
@@ -562,7 +576,7 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
         accountId: selectedAccountId,
         accountType: activeAcc?.type || 'imap',
       });
-      if (result?.success) { if (draftKey) localStorage.removeItem(draftKey); setSuccess(true); setTimeout(() => onBack(), 2000); }
+      if (result?.success) { finishSent(); }
       else setError(result?.error || 'Planung fehlgeschlagen');
       return;
     }
@@ -597,13 +611,11 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
       }
 
       if (result.success) {
-        if (draftKey) localStorage.removeItem(draftKey);
-        setSuccess(true);
+        finishSent();
         window.electronAPI.logAdd('email_sent',
           `E-Mail gesendet: ${form.subject || '(kein Betreff)'}`,
           `An: ${toTags.join(', ')}${ccTags.length ? ' | CC: ' + ccTags.join(', ') : ''}${attachments.length ? ' | ' + attachments.length + ' Anhang/Anhänge' : ''}`
         ).catch(() => {});
-        setTimeout(() => onBack(), 2000);
       } else setError(result.error);
     } catch (e) { setError(e.message); }
     setSending(false);
@@ -940,7 +952,7 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
                   <div className="relative flex items-center" title="Schriftfarbe">
                     <input
                       type="color"
-                      defaultValue="#ffffff"
+                      defaultValue="#000000"
                       onChange={e => setFontColor(e.target.value)}
                       className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent p-0.5"
                       title="Schriftfarbe"
@@ -952,13 +964,16 @@ function ComposeEmail({ onBack, replyTo: replyToProp = null, composeData = null 
               {/* Editor-Inhalt — v6.7.3: kein maxHeight/overflow mehr, Editor
                   wächst mit Inhalt, der äussere Form-Container scrollt. Vermeidet
                   doppelt verschachtelte Scrollbereiche, die sich beim Wheel anfühlen
-                  als ob nichts scrollt. */}
+                  als ob nichts scrollt.
+                  v8.3.2: Schreibfläche immer weiss mit dunkler Schrift, auch im
+                  Dark-Theme — so wie die Mail beim Empfänger aussieht, und
+                  eingefügter Text mit fester schwarzer Farbe bleibt lesbar. */}
               {editorMode === 'richtext' && (
                 <div
                   ref={editorRef}
                   contentEditable
                   suppressContentEditableWarning
-                  className={`w-full min-h-64 p-4 ${c.text} focus:outline-none`}
+                  className="w-full min-h-64 p-4 bg-white text-gray-900 focus:outline-none"
                   style={{ fontSize: '14px', lineHeight: '1.6' }}
                   onKeyDown={e => {
                     if (e.key === 'Enter' && !e.shiftKey) {
