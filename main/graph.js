@@ -7,12 +7,13 @@
 const { ipcMain, shell } = require('electron');
 const security = require('../lib/security');
 const { extractInvitation, normalizeAttachments } = require('../lib/pure');
+const { graphInvitationPath, graphInvitationFromMessage, isGraphMeetingMessage } = require('../lib/graphInvitation');
 
 // Gemeinsame Abhängigkeiten aus main.js — gesetzt durch init()
-let getAccountById, learnContactsFromEmails, learnContactsFromSend, runRulesOnFetchedEmails, secretBox, store;
+let addLogEntry, getAccountById, learnContactsFromEmails, learnContactsFromSend, runRulesOnFetchedEmails, secretBox, store;
 
 function init(ctx) {
-  ({ getAccountById, learnContactsFromEmails, learnContactsFromSend, runRulesOnFetchedEmails, secretBox, store } = ctx);
+  ({ addLogEntry, getAccountById, learnContactsFromEmails, learnContactsFromSend, runRulesOnFetchedEmails, secretBox, store } = ctx);
 }
 
 // ============================================================
@@ -310,74 +311,9 @@ ipcMain.handle('graph:fetchEmails', async (event, accountId, { folder = 'INBOX',
   }
 });
 
-// ─── Graph: Meeting-Einladungen (v7.2.0) ────────────────────────────────────
+// ─── Graph: Meeting-Einladungen (v7.2.0, v9.0.1) ─────────────────────────────
 // Exchange wandelt Einladungen in "eventMessage"-Objekte um und entfernt den
-// text/calendar-Teil. Die Termindaten stehen am verknüpften Kalendereintrag,
-// den Graph per $expand=event mitliefert.
-
-const GRAPH_PARTSTAT = {
-  accepted: 'ACCEPTED',
-  declined: 'DECLINED',
-  tentativelyAccepted: 'TENTATIVE',
-  notResponded: 'NEEDS-ACTION',
-  none: 'NEEDS-ACTION',
-  organizer: 'ACCEPTED'
-};
-
-const GRAPH_MESSAGE_METHOD = {
-  meetingRequest: 'REQUEST',
-  meetingCancelled: 'CANCEL',
-  meetingAccepted: 'REPLY',
-  meetingTentativelyAccepted: 'REPLY',
-  meetingDeclined: 'REPLY'
-};
-
-const GRAPH_WEEKDAYS = {
-  monday: 'Montag', tuesday: 'Dienstag', wednesday: 'Mittwoch', thursday: 'Donnerstag',
-  friday: 'Freitag', saturday: 'Samstag', sunday: 'Sonntag'
-};
-
-function describeGraphRecurrence(recurrence) {
-  const pattern = recurrence?.pattern;
-  if (!pattern) return null;
-  const interval = pattern.interval || 1;
-  const type = String(pattern.type || '').toLowerCase();
-  let text;
-  if (type === 'daily')                             text = interval === 1 ? 'Täglich' : `Alle ${interval} Tage`;
-  else if (type === 'weekly')                       text = interval === 1 ? 'Wöchentlich' : `Alle ${interval} Wochen`;
-  else if (type.includes('monthly'))                text = interval === 1 ? 'Monatlich' : `Alle ${interval} Monate`;
-  else if (type.includes('yearly'))                 text = interval === 1 ? 'Jährlich' : `Alle ${interval} Jahre`;
-  else return null;
-
-  const days = (pattern.daysOfWeek || []).map(d => GRAPH_WEEKDAYS[String(d).toLowerCase()]).filter(Boolean);
-  if (days.length) text += ` am ${days.join(', ')}`;
-
-  const range = recurrence.range || {};
-  if (range.type === 'numbered' && range.numberOfOccurrences) text += `, ${range.numberOfOccurrences}×`;
-  else if (range.type === 'endDate' && range.endDate) text += `, bis ${String(range.endDate).slice(0, 10).split('-').reverse().join('.')}`;
-  return text;
-}
-
-// Graph liefert dateTime ohne Zeitzonen-Suffix; mit Prefer-UTC ist es UTC.
-function graphDateToIso(slot, isAllDay) {
-  const dt = slot?.dateTime || slot?.date;
-  if (!dt) return null;
-  if (isAllDay) return String(dt).slice(0, 10);
-  if (/Z$|[+-]\d{2}:\d{2}$/.test(dt)) return new Date(dt).toISOString();
-  return new Date(dt + 'Z').toISOString();
-}
-
-// Erkennt eine Einladung, ohne für jede geöffnete Mail eine Zusatzabfrage zu
-// riskieren: Graph annotiert abgeleitete Typen mit @odata.type, und Exchange
-// setzt zusätzlich den Header `Content-Class: urn:content-classes:calendarmessage`.
-// Zwei unabhängige Signale — fehlt eines, greift das andere.
-function isGraphMeetingMessage(message) {
-  const odataType = String(message?.['@odata.type'] || '').toLowerCase();
-  if (odataType.includes('eventmessage')) return true;
-  if (message?.meetingMessageType) return true;
-  const headers = message?.internetMessageHeaders || [];
-  return headers.some(h => /^content-class$/i.test(h?.name || '') && /calendarmessage/i.test(h?.value || ''));
-}
+// text/calendar-Teil. Abfrage und Umwandlung stehen in lib/graphInvitation.js.
 
 async function fetchGraphInvitation(accountId, messageId, message) {
   if (!isGraphMeetingMessage(message)) return null;
@@ -385,51 +321,16 @@ async function fetchGraphInvitation(accountId, messageId, message) {
   try {
     const detail = await graphRequest(
       accountId, 'GET',
-      `/me/messages/${gid(messageId)}?$select=id,meetingMessageType,isOutOfDate&$expand=event`,
+      graphInvitationPath(gid(messageId)),
       undefined,
       { 'Prefer': 'outlook.timezone="UTC"' }
     );
-    const ev = detail?.event;
-    if (!ev) return null;
-
-    const method = GRAPH_MESSAGE_METHOD[detail.meetingMessageType] || 'REQUEST';
-    const organizer = ev.organizer?.emailAddress || {};
-
-    return {
-      source: 'graph',
-      method,
-      eventId: ev.id || null,
-      uid: ev.iCalUId || null,
-      sequence: 0,
-      status: ev.isCancelled ? 'CANCELLED' : 'CONFIRMED',
-      summary: ev.subject || '(Kein Titel)',
-      description: ev.bodyPreview || '',
-      location: ev.location?.displayName || '',
-      url: ev.webLink || null,
-      start: graphDateToIso(ev.start, ev.isAllDay),
-      end: graphDateToIso(ev.end, ev.isAllDay),
-      allDay: ev.isAllDay === true,
-      timeZone: ev.start?.timeZone || null,
-      organizer: (organizer.address || organizer.name)
-        ? { name: organizer.name || organizer.address, email: organizer.address || '', partstat: 'ACCEPTED' }
-        : null,
-      attendees: (ev.attendees || []).map(a => ({
-        name: a.emailAddress?.name || a.emailAddress?.address || '',
-        email: a.emailAddress?.address || '',
-        partstat: GRAPH_PARTSTAT[a.status?.response] || 'NEEDS-ACTION',
-        optional: String(a.type || '').toLowerCase() === 'optional',
-        rsvp: true
-      })),
-      rrule: null,
-      recurrence: describeGraphRecurrence(ev.recurrence),
-      meetingUrl: ev.onlineMeeting?.joinUrl || (ev.isOnlineMeeting ? ev.onlineMeetingUrl : null) || null,
-      isCancelled: method === 'CANCEL' || ev.isCancelled === true,
-      isOutOfDate: detail.isOutOfDate === true,
-      myResponse: GRAPH_PARTSTAT[ev.responseStatus?.response] || 'NEEDS-ACTION',
-      filename: 'einladung.ics'
-    };
+    return graphInvitationFromMessage(detail);
   } catch (err) {
+    // v9.0.1: nicht mehr nur in der Konsole — ein stiller Fehler hier hielt
+    // die Einladungskarte bei Microsoft-365-Konten monatelang unsichtbar.
     console.error('[Einladung] Graph-Termin nicht ladbar:', err.message);
+    addLogEntry('error', 'Einladung konnte nicht geladen werden', err.message);
     return null;
   }
 }

@@ -967,7 +967,7 @@ schedulerModule.init({ addLogEntry, getAccountById, getMainWindow: () => mainWin
 translationModule.init({ TRANSLATION_SECRET_KEYS, networkErrorMessage, secretBox, store: sharedStore });
 logbookModule.init({ store: sharedStore });
 contactsModule.init({ store: sharedStore });
-graphModule.init({ getAccountById, learnContactsFromEmails, learnContactsFromSend, runRulesOnFetchedEmails, secretBox, store: sharedStore });
+graphModule.init({ addLogEntry, getAccountById, learnContactsFromEmails, learnContactsFromSend, runRulesOnFetchedEmails, secretBox, store: sharedStore });
 smtpModule.init({ SECRETS_LOCKED_MESSAGE, getAccountById, learnContactsFromSend, saveToSentFolder, store: sharedStore, storedAccountPart });
 imapModule.init({ SECRETS_LOCKED_MESSAGE, addLogEntry, extractListUnsubscribe, getAccountById, getCachedAccounts, getMainWindow: () => mainWindow, learnContactsFromEmails, runRulesOnFetchedEmails, showNotification, store: sharedStore, withOwnInvitationReply });
 searchModule.init({ store: sharedStore });

@@ -96,7 +96,10 @@ export default function InvitationCard({ invitation, account, icsAttachment, onS
   const canRespondImip = !isGraphAccount && !!account?.id && invitation?.method === 'REQUEST'
     && !invitation?.isCancelled && !!invitation?.organizer?.email && !!invitation?.uid;
   const canRespond = canRespondGraph || canRespondImip;
-  const canImport = isGraphAccount && !invitation?.eventId && !!invitation?.start && !invitation?.isCancelled;
+  // v9.0.1: nicht bei Einladungen, die Microsoft 365 nicht (mehr) im Kalender
+  // führt — z.B. abgelehnt und entfernt; eine Übernahme wäre eine verwaiste Kopie.
+  const canImport = isGraphAccount && !invitation?.eventId && !invitation?.notInCalendar
+    && !!invitation?.start && !invitation?.isCancelled;
 
   const badge = METHOD_BADGE[invitation?.method] || METHOD_BADGE.PUBLISH;
   const range = useMemo(() => formatInvitationRange(invitation), [invitation]);
@@ -305,6 +308,11 @@ export default function InvitationCard({ invitation, account, icsAttachment, onS
           <p className={`mt-3 text-xs ${c.textSecondary}`}>
             Die Antwort geht per E-Mail an den Organisator und wird dort im Kalender verbucht.
             {icsAttachment ? ' Den Termin selbst trägst du über «Im Kalender-Programm öffnen» in deinen Kalender ein.' : ''}
+          </p>
+        )}
+        {isGraphAccount && invitation.notInCalendar && invitation.method === 'REQUEST' && !invitation.isCancelled && (
+          <p className={`mt-3 text-xs ${c.textSecondary}`}>
+            Dieser Termin steht nicht in deinem Microsoft-365-Kalender, darum kannst du ihn hier nicht zu- oder absagen. Beantworte ihn in Outlook oder Outlook im Web.
           </p>
         )}
         {!isGraphAccount && !canRespondImip && invitation.method === 'REQUEST' && !invitation.isCancelled && (
